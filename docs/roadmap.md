@@ -51,5 +51,5 @@
 - [x] Add storage recovery policy (`redb` timestamped corruption fallback + lock preservation).
 - [x] Define plugin architecture design (`docs/plugin_architecture.md`).
 - [x] Implement GitHub Actions release build, Inno Setup installer, `SHA256SUMS.txt`, and free GitHub Build Provenance Attestations (`.github/workflows/release.yml`).
-- [ ] Complete v0.7.0 Windows smoke verification pass (`docs/windows_smoke_test_checklist.md`).
+- [x] Complete v0.7.0 Windows smoke verification pass (`docs/windows_smoke_test_checklist.md`).
 - [ ] Apply for free OSS Authenticode signing via SignPath Foundation (optional, post-v0.7).

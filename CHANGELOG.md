@@ -11,9 +11,12 @@ All notable changes to this project will be documented in this file.
 - **Zero-Cost Release Integrity**: Added GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`) and tag-vs-`Cargo.toml` version verification in the release workflow.
 
 ### Fixed
-- **Installer autostart preserved on first launch**: First run without an existing `settings.json` now seeds `run_at_startup` from the HKCU `Run` key written by Inno Setup instead of wiping it with `false`.
+- **Installer autostart preserved on fresh install and upgrade**: Startup now reads the HKCU `Run` key as the source of truth and syncs `settings.json` instead of wiping the installer's choice on first launch.
+- **Clean Exit & Dark Context Menu**: Menu *Exit* now posts `WM_CLOSE` asynchronously (avoiding `RefCell` re-entrancy with `WM_DESTROY`), `TrackPopupMenu` runs without holding `TRAY_STATE`, and popup menus opt into Windows 11 dark mode (`SetPreferredAppMode` + `AllowDarkModeForWindow`).
+- **True 7-Day and 24-Hour Calendar History Windows**: `7-DAY TOTAL` and `24H TOTAL` now filter strictly to the last 7 UTC calendar days and last 24 UTC clock hours rather than the last N active buckets.
 - **Background `wsl.exe` spawn storm**: Added `detect_wsl_fast()` (HKCU registry + `.wslconfig` + one-time `wsl.exe --status` fallback), raised active reclassification cadence to 30 ticks, and added a 5-tick retry backoff while disconnected.
 - **History DB concurrency & byte accounting**: Serialized `redb` access across the background sampler and UI thread (`HISTORY_DB_LOCK`), restored pending bytes if a flush fails, and recorded exact counter byte deltas instead of `rate * nominal_interval`.
+- **Diagnostics accuracy**: Normalized registry `ProductName` from `Windows 10` to `Windows 11` on build `22000+`, and deduplicated running Docker Desktop process entries.
 - **Multi-monitor negative coordinates**: Changed `overlay_x`/`overlay_y` to `Option<i32>` with legacy `-1` migration so monitors placed left or above the primary display restore properly.
 - **Speed unit consistency**: Tray icon (`format_speed_compact_with_unit`) and floating overlay now both honor `SpeedUnit::Bits` vs `SpeedUnit::Bytes`.
 - **Win32 & helper hardening**: Added `WM_ENDSESSION` flush and tray cleanup on Windows sign-out/shutdown, fixed `CreateDIBSection` DC leak, checked `GetMessageW(...).0 > 0`, switched left-click on the tray icon to toggle the overlay, showed the startup welcome balloon once (`has_shown_welcome`), scaled tray icon dimensions via `GetSystemMetricsForDpi`, parsed localized `wsl -l -v` output, and removed `.unwrap()` calls in `wsl-traffic-helper`.
