@@ -24,12 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, HICON, IDI_APPLICATION, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SM_CYSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 use wsl_traffic_core::{SpeedUnit, format_speed, format_speed_compact_with_unit};
-use wsl_traffic_monitor::{MonitorState, NetworkProvider, WslTrafficMonitorService};
+use wsl_traffic_monitor::{
+    MonitorState, MonitorStateSnapshot, NetworkProvider, WslTrafficMonitorService,
+};
 
 use crate::{icon_math, win_history, win_overlay};
 
@@ -83,6 +85,7 @@ trait TrayHandler {
     fn on_destroy(&mut self, hwnd: HWND);
     fn on_end_session(&mut self, hwnd: HWND);
     fn set_overlay_hwnd(&mut self, overlay_hwnd: HWND);
+    fn snapshot_and_settings(&self) -> (MonitorStateSnapshot, wsl_traffic_storage::UserSettings);
 }
 
 pub struct TrayStateImpl<P: NetworkProvider> {
@@ -176,16 +179,9 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
         }
     }
 
-    fn on_tray_icon(&mut self, hwnd: HWND, lparam: LPARAM) {
+    fn on_tray_icon(&mut self, _hwnd: HWND, lparam: LPARAM) {
         let event = lparam.0 as u32;
-        if event == WM_RBUTTONUP {
-            let settings = self
-                .settings
-                .lock()
-                .map(|ts| ts.settings.clone())
-                .unwrap_or_default();
-            show_context_menu(hwnd, &self.service, &settings);
-        } else if event == WM_LBUTTONUP {
+        if event == WM_LBUTTONUP {
             self.toggle_overlay();
         }
     }
@@ -194,9 +190,9 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
     fn on_command(&mut self, hwnd: HWND, wparam: WPARAM) {
         let control_id = wparam.0 & 0xffff;
         if control_id == ID_TRAY_EXIT {
-            // Safety: hwnd is verified to be a valid handle before invocation.
+            // Post WM_CLOSE asynchronously so WM_COMMAND releases TRAY_STATE before WM_DESTROY runs.
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         } else if control_id == ID_TRAY_HISTORY {
             win_history::open_history_window(hwnd);
@@ -285,6 +281,16 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
     fn set_overlay_hwnd(&mut self, overlay_hwnd: HWND) {
         self.hwnd_overlay = Some(overlay_hwnd);
     }
+
+    fn snapshot_and_settings(&self) -> (MonitorStateSnapshot, wsl_traffic_storage::UserSettings) {
+        let snapshot = self.service.get_snapshot();
+        let settings = self
+            .settings
+            .lock()
+            .map(|ts| ts.settings.clone())
+            .unwrap_or_default();
+        (snapshot, settings)
+    }
 }
 
 impl<P: NetworkProvider> TrayStateImpl<P> {
@@ -362,13 +368,25 @@ unsafe extern "system" fn WndProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TRAY_ICON => {
-            TRAY_STATE.with(|state| {
-                if let Ok(mut guard) = state.try_borrow_mut() {
-                    if let Some(handler) = guard.as_mut() {
-                        handler.on_tray_icon(hwnd, lparam);
-                    }
+            if lparam.0 as u32 == WM_RBUTTONUP {
+                let data = TRAY_STATE.with(|state| {
+                    state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().map(|h| h.snapshot_and_settings()))
+                });
+                if let Some((snapshot, settings)) = data {
+                    show_context_menu(hwnd, &snapshot, &settings);
                 }
-            });
+            } else {
+                TRAY_STATE.with(|state| {
+                    if let Ok(mut guard) = state.try_borrow_mut() {
+                        if let Some(handler) = guard.as_mut() {
+                            handler.on_tray_icon(hwnd, lparam);
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -382,16 +400,15 @@ unsafe extern "system" fn WndProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_OVERLAY_RBUTTONUP => {
-            TRAY_STATE.with(|state| {
-                if let Ok(mut guard) = state.try_borrow_mut() {
-                    if let Some(handler) = guard.as_mut() {
-                        handler.on_tray_icon(
-                            hwnd,
-                            LPARAM(windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP as isize),
-                        );
-                    }
-                }
+            let data = TRAY_STATE.with(|state| {
+                state
+                    .try_borrow()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|h| h.snapshot_and_settings()))
             });
+            if let Some((snapshot, settings)) = data {
+                show_context_menu(hwnd, &snapshot, &settings);
+            }
             LRESULT(0)
         }
         WM_OVERLAY_OPEN_HISTORY => {
@@ -406,6 +423,9 @@ unsafe extern "system" fn WndProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             });
+            unsafe {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         WM_ENDSESSION => {
@@ -664,12 +684,42 @@ fn create_speed_icon(hwnd: HWND, down_text: &str, up_text: &str) -> Option<HICON
 }
 
 #[allow(unsafe_code)]
-fn show_context_menu<P: NetworkProvider>(
+fn enable_dark_context_menus() {
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::PCSTR;
+
+    // Safety: uxtheme.dll ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes)
+    // are stable entry points on Windows 10 1903+ / Windows 11. Failure to load or
+    // resolve them is ignored so older builds keep standard light menus.
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
+        if let Some(set_mode) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+            let func = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(i32) -> i32,
+            >(set_mode);
+            let _ = func(2); // ForceDark
+        }
+        if let Some(flush) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+            let func = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(),
+            >(flush);
+            func();
+        }
+        let _ = FreeLibrary(hmod);
+    }
+}
+
+#[allow(unsafe_code)]
+fn show_context_menu(
     hwnd: HWND,
-    service: &WslTrafficMonitorService<P>,
+    snapshot: &MonitorStateSnapshot,
     settings: &wsl_traffic_storage::UserSettings,
 ) {
-    let snapshot = service.get_snapshot();
     let download_str = format!(
         "Download: {}",
         format_speed(snapshot.download_speed, settings.speed_unit)
@@ -874,6 +924,7 @@ pub fn run_tray_ui<P: NetworkProvider>(
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+        enable_dark_context_menus();
 
         // Register TaskbarCreated message to survive Explorer restarts
         let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
