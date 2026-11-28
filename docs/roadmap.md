@@ -31,22 +31,25 @@
 
 ## Phase 4: Optional Guest Attribution
 
-- [ ] Prototype a Linux-side helper.
-- [ ] Evaluate per-distro and per-process feasibility.
-- [ ] Define the helper protocol and permissions model.
+- [x] Prototype a Linux-side helper (`apps/wsl-traffic-helper`) and protocol (`crates/wsl-traffic-agent-protocol`).
+- [ ] Evaluate per-distro and per-process feasibility on live WSL2.
+- [ ] Integrate host-to-guest IPC and permissions model (deferred past v0.7).
 
-## Phase 5: v0.6 Stabilization Milestone
+## Phase 5: v0.6–v0.7 Stabilization Milestone
 
-- [x] Reconcile status wording across `README.md`, `docs/roadmap.md`, and `CHANGELOG.md` for **v0.6.0**.
+- [x] Reconcile status wording across `README.md`, `docs/roadmap.md`, and `CHANGELOG.md`.
 - [x] Audit production `unwrap()` calls and add poison-safe mutex lock recovery.
-- [x] Execute full Windows soak & smoke test matrix (`docs/windows_smoke_test_checklist.md`).
-- [x] Harden GitHub Actions release workflow artifact validation.
+- [x] Execute initial Windows soak & smoke test matrix (`docs/windows_smoke_test_checklist.md` for v0.6).
+- [x] Harden GitHub Actions release workflow artifact validation and tag/version verification.
 - [x] Publish Code-Signing Architecture Decision Record (`docs/adr/0001-code-signing-strategy.md`).
+- [x] Redesign floating HUD overlay (live sparkline, Windows 11 DWM styling) and native dark-mode Usage History window.
+- [x] Eliminate background `wsl.exe` polling storm, serialize `redb` history access, hot-reload `settings.json`, and preserve installer autostart.
 
-## Phase 6: v1.0 Release Sign-off
+## Phase 6: Release & Distribution
 
 - [x] Harden autostart behavior (`is_autostart_enabled` query & path double-quoting).
-- [x] Add storage recovery policy (`redb` timestamped corruption fallback).
+- [x] Add storage recovery policy (`redb` timestamped corruption fallback + lock preservation).
 - [x] Define plugin architecture design (`docs/plugin_architecture.md`).
-- [x] Implement GitHub Actions release build & SHA-256 checksum pipeline (`.github/workflows/release.yml`).
-- [ ] Implement Authenticode / Azure Trusted Signing code-signing pipeline.
+- [x] Implement GitHub Actions release build, Inno Setup installer, `SHA256SUMS.txt`, and free GitHub Build Provenance Attestations (`.github/workflows/release.yml`).
+- [ ] Complete v0.7.0 Windows smoke verification pass (`docs/windows_smoke_test_checklist.md`).
+- [ ] Apply for free OSS Authenticode signing via SignPath Foundation (optional, post-v0.7).

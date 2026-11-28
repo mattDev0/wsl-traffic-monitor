@@ -1,8 +1,8 @@
 # WSL Traffic Monitor Architecture
 
-Status: proposed architecture  
-Date: 2026-07-18  
-Implementation status: Phase 0 (Validation Harness) implemented
+Status: implemented (NAT-mode MVP, rolling history, native tray/HUD/history UI, per-user installer)  
+Date: 2026-07-18 (updated 2026-11-28)  
+Implementation status: Phases 0–3 & v0.7.0 release hardening implemented; Phase 4 optional guest helper remains prototype-only
 
 ## Product Goal
 

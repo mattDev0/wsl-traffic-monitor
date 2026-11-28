@@ -2,12 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2026-11-28
+
+### Added
+- **Redesigned Windows 11 Floating HUD Overlay**: Dark-glass card (`224x98` logical px) with Windows 11 rounded corners (`DWMWCP_ROUND`), crisp status pill (`NAT`, `NAT · MED`, `OFFLINE`, `UNSUPPORTED`), right-aligned live download/upload speeds, a 48-sample dual-series sparkline chart, drag cursor feedback, and double-click to open Usage History.
+- **Native Dark-Mode Usage History Window**: Dedicated Windows 11 dark-themed window replacing the basic message box, featuring **Daily (7d)** and **Hourly (24h)** tabs, summary cards (Today / Period Total / Peak Bucket), proportional download/upload bars, and instant Refresh.
+- **Tray Menu Controls & Live Settings Hot-Reload**: Added one-click *Use Bits (Mbps)* unit toggle and *Reset Overlay Position* menu items; edits to `settings.json` now reload live without restarting or getting overwritten by tray/overlay actions.
+- **Zero-Cost Release Integrity**: Added GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`) and tag-vs-`Cargo.toml` version verification in the release workflow.
+
+### Fixed
+- **Installer autostart preserved on first launch**: First run without an existing `settings.json` now seeds `run_at_startup` from the HKCU `Run` key written by Inno Setup instead of wiping it with `false`.
+- **Background `wsl.exe` spawn storm**: Added `detect_wsl_fast()` (HKCU registry + `.wslconfig` + one-time `wsl.exe --status` fallback), raised active reclassification cadence to 30 ticks, and added a 5-tick retry backoff while disconnected.
+- **History DB concurrency & byte accounting**: Serialized `redb` access across the background sampler and UI thread (`HISTORY_DB_LOCK`), restored pending bytes if a flush fails, and recorded exact counter byte deltas instead of `rate * nominal_interval`.
+- **Multi-monitor negative coordinates**: Changed `overlay_x`/`overlay_y` to `Option<i32>` with legacy `-1` migration so monitors placed left or above the primary display restore properly.
+- **Speed unit consistency**: Tray icon (`format_speed_compact_with_unit`) and floating overlay now both honor `SpeedUnit::Bits` vs `SpeedUnit::Bytes`.
+- **Win32 & helper hardening**: Added `WM_ENDSESSION` flush and tray cleanup on Windows sign-out/shutdown, fixed `CreateDIBSection` DC leak, checked `GetMessageW(...).0 > 0`, switched left-click on the tray icon to toggle the overlay, showed the startup welcome balloon once (`has_shown_welcome`), scaled tray icon dimensions via `GetSystemMetricsForDpi`, parsed localized `wsl -l -v` output, and removed `.unwrap()` calls in `wsl-traffic-helper`.
+
+### Changed
+- Replaced paid Azure Trusted Signing in CI with free GitHub Build Provenance Attestations and `SHA256SUMS.txt` checksums (see [ADR 0001](docs/adr/0001-code-signing-strategy.md)).
+
 ## [0.6.1] - 2026-08-09
 
 ### Added
 - **Per-user installer** (Inno Setup). Installs without administrator rights, offers a
-  run-at-sign-in option, and closes a running instance cleanly before install or
-  uninstall so pending usage history is flushed rather than lost.
+  run-at-sign-in option, and uses `AppMutex` to prompt the user to close a running
+  instance before install or uninstall so pending usage history is flushed cleanly.
 - **Windows version resource and application icon**. `Properties -> Details` now reports
   the real version, product name and licence; the generic system icon is gone.
 - **Azure Trusted Signing pipeline**, authenticating by OIDC federation. Inactive until

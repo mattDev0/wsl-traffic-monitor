@@ -2,25 +2,23 @@
 
 ![wsl-traffic-monitor screenshot](docs/assets/screenshot.png)
 
-WSL Traffic Monitor is a lightweight native Windows application for measuring WSL2 network traffic and showing real-time upload/download speeds in a tray/taskbar interface.
+WSL Traffic Monitor is a lightweight native Windows application for measuring WSL2 network traffic and showing real-time upload/download speeds in a system tray icon and floating HUD overlay.
 
-This repository contains a full **v0.5.0 Pre-Release**. It includes the core NAT-mode traffic sampler, native Windows system tray UI with Per-Monitor V2 DPI awareness, high-DPI floating display overlay, rolling usage history (`redb` backed), strongly-typed error architecture, and automated release pipeline.
+## Features
 
-### Known Limitations
-- **Windows Smoke-Testing**: The tray icon, floating overlay, and history persistence are feature-complete. Extended validation for long-running uptime, Explorer restarts, and Windows network-change events is tracked in `docs/windows_smoke_test_checklist.md`.
-- **Docker Desktop**: Docker installations and WSL backend VMs are detected to improve confidence scoring, but their NAT traffic is currently blended with regular WSL traffic and is not explicitly separated.
+- **Native Tray & Dynamic Speed Icon**: Renders live download/upload rates with per-pixel alpha directly in the Windows notification area, with left-click overlay toggle and right-click controls.
+- **Windows 11 Dark-Glass Floating HUD**: Compact, draggable, Per-Monitor V2 DPI-aware overlay with rounded corners, live 48-sample dual-series sparkline, confidence status badge, and double-click shortcut to history.
+- **Native Dark-Mode Usage History**: Dedicated Usage History window backed by `redb` with **Daily (7d)** and **Hourly (24h)** views, summary cards, and proportional breakdown bars.
+- **Accurate NAT Isolation**: Polls the WSL2 Hyper-V virtual adapter directly via IP Helper `GetIfEntry2` (0% rounded CPU, ~2.2 MB working set observed on Windows 11).
+- **Read-Only `.wslconfig` Safety**: Explicitly detects `mirrored`, `virtioproxy`, and `none` networking modes as `[UNSUPPORTED]` without ever modifying user configuration.
+- **Diagnostics Export & CLI**: Export sanitized host/WSL/Docker/adapter diagnostics as text (`-d`) or JSON (`-j`).
+
+## Known Limitations
+
 - **Networking Modes**: NAT mode is fully supported for host-side tracking. Mirrored, VirtioProxy, and `none` modes are detected in `.wslconfig` and safely reported as unsupported without mutating user config.
-- **Code Signing**: Release binaries are currently **unsigned**, so Windows SmartScreen warns on first run (More info -> Run anyway). Azure Trusted Signing is provisioned and wired into the release workflow, but no certificate can be issued until Microsoft completes identity validation. See [ADR 0001](docs/adr/0001-code-signing-strategy.md). Verify the SHA-256 checksum published with each release in the meantime.
-
-## Current Status
-
-- **Phase 0, 1 & 2 (Completed)**: Fully native Windows tray application running in the background. It monitors WSL NAT traffic, records rolling history in a `redb` database, and offers a right-click UI for diagnostics, history, and settings.
-- **Phase 3 (Completed / Read-Only Safety)**: Mirrored networking, VirtioProxy, and disabled networking are explicitly detected and reported as `UnsupportedNetworkingMode` with visual UI warnings, keeping `.wslconfig` strictly read-only.
-- **Phase 5 (v0.5.0 Pre-Release in Progress)**: GitHub Actions release workflow (`.github/workflows/release.yml`) builds Windows release binaries, SHA-256 checksums, and publishes tagged GitHub Releases (`v0.5.0`).
-- **Floating Display Overlay**: Compact, glanceable, borderless desktop card showing real-time upload/download speeds and confidence status (`[NAT: HIGH]`). Features position persistence, ClearType rendering, and draggable placement.
-- **Typed Error Architecture**: Strongly typed error enums across 6 workspace crates (`WindowsError`, `WslError`, `StorageError`, `MonitorError`, `DiagnosticsError`, `UiError`).
-- **Cross-Compilation**: Verified target compilation for both Linux and Windows (using `x86_64-pc-windows-gnu`).
-- **Tests & Lints (Clean)**: All 30 unit tests pass, free of clippy/rustc warnings.
+- **Docker Desktop**: Docker installations and WSL backend VMs are detected to adjust confidence scoring (`Medium`), as Docker NAT traffic shares the WSL virtual adapter and is not separated out.
+- **Code Signing**: Release binaries are currently **unsigned** (no paid Authenticode certificate), so Windows SmartScreen warns on first run (*More info -> Run anyway*). Every release includes SHA-256 checksums (`SHA256SUMS.txt`) and GitHub Build Provenance Attestations so you can verify artifact integrity before running. See [ADR 0001](docs/adr/0001-code-signing-strategy.md).
+- **Windows Smoke Verification**: Extended multi-day soak testing and mixed-DPI multi-monitor checks remain manual items in [docs/windows_smoke_test_checklist.md](docs/windows_smoke_test_checklist.md).
 
 ## Demo
 
@@ -30,61 +28,70 @@ This repository contains a full **v0.5.0 Pre-Release**. It includes the core NAT
 
 Download from the [latest release](https://github.com/mattDev0/wsl-traffic-monitor/releases):
 
-- **`wsl-traffic-monitor-<version>-setup.exe`** — installer. Per-user, no administrator
-  rights required, and offers a "start when I sign in" option.
+- **`wsl-traffic-monitor-<version>-setup.exe`** — per-user installer. No administrator rights required, includes an optional "Start when I sign in" task, and prompts if an existing instance is running during upgrade/uninstall.
 - **`wsl-traffic-monitor-<version>-windows-x64.zip`** — portable build.
 
-Prefer the installer if you want the app to run at sign-in. Autostart records the
-executable's current path, so with the portable build, moving the folder silently breaks
-startup.
+Prefer the installer if you want the app to run at sign-in. Autostart records the executable's current path, so with the portable build, moving the folder breaks startup.
 
-Requires Windows 10 version 1903 or later.
+Requires Windows 10 version 1903 or later (x64).
 
-## Running the Application & Harness
+### Verifying Downloads
 
-To cross-compile the Windows binaries from a Linux environment:
-```bash
-cargo build --release --target x86_64-pc-windows-gnu
+```powershell
+# Verify GitHub Build Provenance (requires GitHub CLI)
+gh attestation verify .\wsl-traffic-monitor-<version>-setup.exe --owner mattDev0
+
+# Verify SHA-256 checksum against SHA256SUMS.txt
+Get-FileHash -Algorithm SHA256 .\wsl-traffic-monitor-<version>-setup.exe
 ```
-The application binary will be generated at `target/x86_64-pc-windows-gnu/release/wsl-traffic-monitor.exe`.
 
-To run the application or diagnostic utility on a Windows host:
+## Running the Application & Diagnostics
+
+To cross-compile the Windows binary from Linux:
+```bash
+cargo build --release --target x86_64-pc-windows-gnu --package wsl-traffic-monitor-app
+```
+Output: `target/x86_64-pc-windows-gnu/release/wsl-traffic-monitor.exe`.
+
+On a Windows host:
 ```cmd
-# Run background monitor & UI overlay:
+# Run background monitor, tray icon, and floating HUD:
 wsl-traffic-monitor.exe
 
-# Export report in structured JSON format:
+# Print diagnostics report in text or structured JSON:
+wsl-traffic-monitor.exe --diagnostics
 wsl-traffic-monitor.exe --json
 ```
 
 ## Workspace Layout
 
-- `apps/wsl-traffic-monitor`: Application entry point and CLI diagnostic flags.
+- `apps/wsl-traffic-monitor`: Application entry point, version resources, CLI diagnostics, and Phase 0 experiment harness.
+- `apps/wsl-traffic-helper`: Early prototype Linux guest helper (Phase 4, not yet integrated).
 - `crates/wsl-traffic-core`: Shared domain types, speed formatting, and constants.
-- `crates/wsl-traffic-windows`: Native Win32 API bindings (`GetIfEntry2`, registry, autostart).
-- `crates/wsl-traffic-wsl`: WSL discovery, distribution parsing, and read-only `.wslconfig` inspector.
-- `crates/wsl-traffic-monitor`: Core sampling engine, candidate classification, and state machine.
-- `crates/wsl-traffic-ui`: System tray UI, context menus, and floating display overlay.
-- `crates/wsl-traffic-storage`: User settings serialization and `redb` history database.
+- `crates/wsl-traffic-windows`: Native Win32 API bindings (`GetIfEntry2`, registry, process checks, autostart).
+- `crates/wsl-traffic-wsl`: WSL discovery, localized `wsl.exe` parsing, and read-only `.wslconfig` inspector.
+- `crates/wsl-traffic-monitor`: Core sampling engine, adapter classifier, and state machine.
+- `crates/wsl-traffic-ui`: System tray UI, floating HUD overlay with sparkline, and dark-mode Usage History window.
+- `crates/wsl-traffic-storage`: Validated user settings and `redb` history database with corruption recovery.
 - `crates/wsl-traffic-diagnostics`: Diagnostic report generator and text/JSON export.
-- `crates/wsl-traffic-agent-protocol`: Shared protocol types for optional guest communication.
+- `crates/wsl-traffic-agent-protocol`: Protocol types reserved for optional guest communication.
 
 ## Development
 
-Required:
+Required: Rust stable 1.85 or newer.
 
-- Rust stable, 1.85 or newer.
-
-Useful commands:
-
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace --all-targets`
-- `cargo doc --workspace --no-deps`
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo doc --workspace --no-deps
+```
 
 ## Documentation
 
-- [Research](docs/research.md)
 - [Architecture](docs/architecture.md)
+- [Empirical Validation Report](docs/validation_report.md)
+- [Windows Smoke-Test Checklist](docs/windows_smoke_test_checklist.md)
+- [Code Signing Strategy (ADR 0001)](docs/adr/0001-code-signing-strategy.md)
 - [Roadmap](docs/roadmap.md)
 - [Changelog](CHANGELOG.md)
