@@ -17,12 +17,22 @@ use std::time::{Duration, Instant};
 /// Logical storage schema version reserved for future migrations.
 pub const STORAGE_SCHEMA_VERSION: u16 = 0;
 
+/// Minimum allowed polling interval in milliseconds.
+pub const MIN_POLL_INTERVAL_MS: u64 = 250;
+/// Maximum allowed polling interval in milliseconds.
+pub const MAX_POLL_INTERVAL_MS: u64 = 60_000;
+/// Minimum allowed overlay opacity percentage.
+pub const MIN_OVERLAY_OPACITY: u8 = 50;
+/// Maximum allowed overlay opacity percentage.
+pub const MAX_OVERLAY_OPACITY: u8 = 100;
+
 pub use wsl_traffic_core::SpeedUnit;
 
 /// User configuration settings for WSL Traffic Monitor.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct UserSettings {
-    /// Polling interval in milliseconds (default: 1000).
+    /// Polling interval in milliseconds (default: 1000, clamped to 250..=60000).
     pub poll_interval_ms: u64,
     /// Speed display units (default: `SpeedUnit::Bytes`).
     pub speed_unit: SpeedUnit,
@@ -31,26 +41,25 @@ pub struct UserSettings {
     /// Whether the floating overlay is visible (default: true).
     #[serde(default = "default_true")]
     pub show_overlay: bool,
-    /// X position of the floating overlay (default: -1 for auto/bottom-right).
-    #[serde(default = "default_neg_one")]
-    pub overlay_x: i32,
-    /// Y position of the floating overlay (default: -1 for auto/bottom-right).
-    #[serde(default = "default_neg_one")]
-    pub overlay_y: i32,
+    /// Saved X position of the floating overlay (`None` for auto/bottom-right).
+    #[serde(default)]
+    pub overlay_x: Option<i32>,
+    /// Saved Y position of the floating overlay (`None` for auto/bottom-right).
+    #[serde(default)]
+    pub overlay_y: Option<i32>,
     /// Whether overlay position is locked from dragging (default: false).
     #[serde(default)]
     pub overlay_locked: bool,
     /// Overlay opacity percentage (50-100, default: 90).
     #[serde(default = "default_opacity")]
     pub overlay_opacity: u8,
+    /// Whether the first-run system tray welcome notification has already been shown.
+    #[serde(default)]
+    pub has_shown_welcome: bool,
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn default_neg_one() -> i32 {
-    -1
 }
 
 fn default_opacity() -> u8 {
@@ -64,40 +73,70 @@ impl Default for UserSettings {
             speed_unit: SpeedUnit::Bytes,
             run_at_startup: false,
             show_overlay: true,
-            overlay_x: -1,
-            overlay_y: -1,
+            overlay_x: None,
+            overlay_y: None,
             overlay_locked: false,
             overlay_opacity: 90,
+            has_shown_welcome: false,
         }
+    }
+}
+
+impl UserSettings {
+    /// Clamp numeric settings to safe bounds and migrate legacy sentinel coordinates.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.poll_interval_ms = self
+            .poll_interval_ms
+            .clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+        self.overlay_opacity = self
+            .overlay_opacity
+            .clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+        if self.overlay_x == Some(-1) && self.overlay_y == Some(-1) {
+            self.overlay_x = None;
+            self.overlay_y = None;
+        }
+        self
     }
 }
 
 /// Retrieve the absolute path to the settings file.
 #[must_use]
 pub fn get_settings_path() -> Option<PathBuf> {
-    if cfg!(test) {
-        Some(std::env::temp_dir().join("wsl_traffic_settings_test.json"))
-    } else if let Ok(val) = std::env::var("WSL_TRAFFIC_SETTINGS") {
+    if let Ok(val) = std::env::var("WSL_TRAFFIC_SETTINGS") {
         Some(PathBuf::from(val))
+    } else if cfg!(test) {
+        Some(std::env::temp_dir().join("wsl_traffic_settings_test.json"))
     } else {
         ProjectDirs::from("com", "wsl-traffic-monitor", "WSL Traffic Monitor")
             .map(|proj| proj.config_dir().join("settings.json"))
     }
 }
 
+/// Load user settings if the settings file exists and parses cleanly.
+/// Returns `None` when the file is missing, unreadable, or invalid.
+#[must_use]
+pub fn load_settings_if_exists() -> Option<UserSettings> {
+    let path = get_settings_path()?;
+    if !path.exists() {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let settings = serde_json::from_str::<UserSettings>(&content).ok()?;
+    Some(settings.sanitized())
+}
+
 /// Load user settings from the configuration file. Falls back to defaults on failure or missing file.
 #[must_use]
 pub fn load_settings() -> UserSettings {
-    if let Some(path) = get_settings_path() {
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(settings) = serde_json::from_str::<UserSettings>(&content) {
-                    return settings;
-                }
-            }
-        }
-    }
-    UserSettings::default()
+    load_settings_if_exists().unwrap_or_else(|| UserSettings::default().sanitized())
+}
+
+/// Retrieve the last modification timestamp of the settings file, if it exists.
+#[must_use]
+pub fn get_settings_modified_time() -> Option<std::time::SystemTime> {
+    let path = get_settings_path()?;
+    fs::metadata(path).ok()?.modified().ok()
 }
 
 /// Save user settings to the configuration file.
@@ -113,7 +152,8 @@ pub fn save_settings(settings: &UserSettings) -> Result<(), StorageError> {
         fs::create_dir_all(parent)?;
     }
 
-    let content = serde_json::to_string_pretty(settings)?;
+    let sanitized = settings.clone().sanitized();
+    let content = serde_json::to_string_pretty(&sanitized)?;
     fs::write(path, content)?;
     Ok(())
 }
@@ -130,18 +170,36 @@ struct HistoryState {
 }
 
 static HISTORY_STATE: Mutex<Option<HistoryState>> = Mutex::new(None);
+// Serializes all redb open/read/write access across the background sampler and UI thread.
+static HISTORY_DB_LOCK: Mutex<()> = Mutex::new(());
 
 /// Retrieve the absolute path to the history database.
 #[must_use]
 pub fn get_history_db_path() -> Option<PathBuf> {
-    if cfg!(test) {
-        Some(std::env::temp_dir().join("wsl_traffic_history_test.redb"))
-    } else if let Ok(val) = std::env::var("WSL_TRAFFIC_HISTORY_DB") {
+    if let Ok(val) = std::env::var("WSL_TRAFFIC_HISTORY_DB") {
         Some(PathBuf::from(val))
+    } else if cfg!(test) {
+        Some(std::env::temp_dir().join("wsl_traffic_history_test.redb"))
     } else {
         ProjectDirs::from("com", "wsl-traffic-monitor", "WSL Traffic Monitor")
             .map(|proj| proj.data_dir().join("history.redb"))
     }
+}
+
+fn restore_pending_usage(up: u64, down: u64) {
+    if up == 0 && down == 0 {
+        return;
+    }
+    let mut lock = HISTORY_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = lock.get_or_insert_with(|| HistoryState {
+        pending_up: 0,
+        pending_down: 0,
+        last_flush: Instant::now(),
+    });
+    state.pending_up = state.pending_up.saturating_add(up);
+    state.pending_down = state.pending_down.saturating_add(down);
 }
 
 fn pack_totals(up: u64, down: u64) -> [u8; 16] {
@@ -193,7 +251,10 @@ pub fn record_usage(upload_bytes: u64, download_bytes: u64) -> Result<(), Storag
         // Release lock before doing blocking disk I/O
         drop(lock);
 
-        flush_to_db(up, down)?;
+        if let Err(err) = flush_to_db(up, down) {
+            restore_pending_usage(up, down);
+            return Err(err);
+        }
     }
 
     Ok(())
@@ -218,7 +279,10 @@ pub fn flush_history() -> Result<(), StorageError> {
 
         drop(lock);
 
-        flush_to_db(up, down)?;
+        if let Err(err) = flush_to_db(up, down) {
+            restore_pending_usage(up, down);
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -273,6 +337,10 @@ fn flush_to_db(up: u64, down: u64) -> Result<(), StorageError> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)?;
     }
+
+    let _db_guard = HISTORY_DB_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Open or recover database
     let db = open_or_recover_db(&db_path)?;
@@ -342,6 +410,11 @@ fn get_history_from_table(
     let Some(db_path) = get_history_db_path() else {
         return Ok(Vec::new());
     };
+
+    let _db_guard = HISTORY_DB_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     if !db_path.exists() {
         return Ok(Vec::new());
     }
@@ -433,5 +506,138 @@ mod tests {
         assert_eq!(down, 600);
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_settings_sanitized_and_legacy_migration() {
+        let clamped = UserSettings {
+            poll_interval_ms: 0,
+            overlay_opacity: 10,
+            overlay_x: Some(-1),
+            overlay_y: Some(-1),
+            ..UserSettings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.poll_interval_ms, MIN_POLL_INTERVAL_MS);
+        assert_eq!(clamped.overlay_opacity, MIN_OVERLAY_OPACITY);
+        assert_eq!(clamped.overlay_x, None);
+        assert_eq!(clamped.overlay_y, None);
+
+        let upper = UserSettings {
+            poll_interval_ms: 999_999,
+            overlay_opacity: 200,
+            overlay_x: Some(-1920),
+            overlay_y: Some(-200),
+            ..UserSettings::default()
+        }
+        .sanitized();
+        assert_eq!(upper.poll_interval_ms, MAX_POLL_INTERVAL_MS);
+        assert_eq!(upper.overlay_opacity, MAX_OVERLAY_OPACITY);
+        assert_eq!(upper.overlay_x, Some(-1920));
+        assert_eq!(upper.overlay_y, Some(-200));
+
+        // Legacy JSON with -1 sentinel deserializes and migrates via sanitized()
+        let legacy_json = r#"{
+            "poll_interval_ms": 1000,
+            "speed_unit": "Bytes",
+            "run_at_startup": false,
+            "overlay_x": -1,
+            "overlay_y": -1
+        }"#;
+        let parsed: UserSettings = serde_json::from_str(legacy_json).unwrap();
+        let migrated = parsed.sanitized();
+        assert_eq!(migrated.overlay_x, None);
+        assert_eq!(migrated.overlay_y, None);
+        assert!(!migrated.has_shown_welcome);
+    }
+
+    #[test]
+    fn test_open_or_recover_db_archives_corrupt_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wsl_traffic_corrupt_test_{}_{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("history.redb");
+        std::fs::write(&db_path, b"not a valid redb file").unwrap();
+
+        let db = open_or_recover_db(&db_path).unwrap();
+        drop(db);
+
+        let has_backup = std::fs::read_dir(&temp_dir).unwrap().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("history_corrupt_") && name.ends_with(".redb.bak")
+        });
+        assert!(has_backup, "expected corrupt DB to be archived as .bak");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_open_or_recover_db_does_not_destroy_locked_db() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wsl_traffic_locked_test_{}_{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("history.redb");
+
+        let held_db = Database::create(&db_path).unwrap();
+        let err = open_or_recover_db(&db_path).unwrap_err();
+        assert!(matches!(err, StorageError::DatabaseOpen(_)));
+        drop(held_db);
+
+        let has_backup = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!has_backup, "locked DB must not be archived as corrupt");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_record_and_flush_history_roundtrip() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wsl_traffic_roundtrip_test_{}_{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("history.redb");
+
+        // Drain any pending state from prior operations before switching DB path
+        if let Ok(mut lock) = HISTORY_STATE.lock() {
+            *lock = None;
+        }
+
+        unsafe {
+            std::env::set_var("WSL_TRAFFIC_HISTORY_DB", &db_path);
+        }
+
+        record_usage(1234, 5678).unwrap();
+        flush_history().unwrap();
+
+        let hourly = get_hourly_history(10).unwrap();
+        let daily = get_daily_history(10).unwrap();
+        assert_eq!(hourly.len(), 1);
+        assert_eq!(hourly[0].1, 1234);
+        assert_eq!(hourly[0].2, 5678);
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].1, 1234);
+        assert_eq!(daily[0].2, 5678);
+
+        unsafe {
+            std::env::remove_var("WSL_TRAFFIC_HISTORY_DB");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
