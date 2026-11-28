@@ -684,18 +684,31 @@ fn create_speed_icon(hwnd: HWND, down_text: &str, up_text: &str) -> Option<HICON
 }
 
 #[allow(unsafe_code)]
+fn get_or_load_uxtheme() -> Option<windows::Win32::Foundation::HMODULE> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+
+    // Safety: uxtheme.dll is intentionally kept loaded for the process lifetime so
+    // g_preferredAppMode is not reset when the refcount drops to zero.
+    unsafe {
+        GetModuleHandleW(w!("uxtheme.dll"))
+            .or_else(|_| LoadLibraryW(w!("uxtheme.dll")))
+            .ok()
+    }
+}
+
+#[allow(unsafe_code)]
 fn enable_dark_context_menus() {
-    use windows::Win32::Foundation::FreeLibrary;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
     use windows::core::PCSTR;
 
+    let Some(hmod) = get_or_load_uxtheme() else {
+        return;
+    };
+
     // Safety: uxtheme.dll ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes)
-    // are stable entry points on Windows 10 1903+ / Windows 11. Failure to load or
-    // resolve them is ignored so older builds keep standard light menus.
+    // are stable entry points on Windows 10 1903+ / Windows 11. Failure to resolve
+    // them is ignored so older builds keep standard light menus.
     unsafe {
-        let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
-            return;
-        };
         if let Some(set_mode) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
             let func = std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
@@ -710,7 +723,42 @@ fn enable_dark_context_menus() {
             >(flush);
             func();
         }
-        let _ = FreeLibrary(hmod);
+    }
+}
+
+#[allow(unsafe_code)]
+fn enable_dark_mode_for_window(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    use windows::core::PCSTR;
+
+    // Safety: uxtheme.dll ordinals 133 (AllowDarkModeForWindow) and 136 (FlushMenuThemes)
+    // and DWMWA_USE_IMMERSIVE_DARK_MODE opt the tray owner window into dark popup menus.
+    unsafe {
+        if let Some(hmod) = get_or_load_uxtheme() {
+            if let Some(allow_dark) = GetProcAddress(hmod, PCSTR(133usize as *const u8)) {
+                let func = std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(HWND, i32) -> i32,
+                >(allow_dark);
+                let _ = func(hwnd, 1);
+            }
+            if let Some(flush) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+                let func = std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(),
+                >(flush);
+                func();
+            }
+        }
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            u32::try_from(std::mem::size_of_val(&dark)).unwrap_or(4),
+        );
     }
 }
 
@@ -976,6 +1024,8 @@ pub fn run_tray_ui<P: NetworkProvider>(
         .map_err(|e| UiError::WindowCreationFailed {
             details: format!("{e}"),
         })?;
+
+        enable_dark_mode_for_window(hwnd);
 
         // Create the floating display overlay window
         if let Ok(overlay_hwnd) = win_overlay::create_overlay_window(hwnd, &shared_settings) {
