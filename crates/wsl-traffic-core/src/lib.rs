@@ -74,16 +74,42 @@ pub fn format_speed(bytes_per_sec: f64, unit: SpeedUnit) -> String {
 
 /// Format speed into a compact string suitable for icon rendering (e.g. "1.2M", "500K", "0").
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn format_speed_compact(bytes_per_sec: f64) -> String {
-    if bytes_per_sec >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1}G", bytes_per_sec / (1024.0 * 1024.0 * 1024.0))
-    } else if bytes_per_sec >= 1024.0 * 1024.0 {
-        format!("{:.1}M", bytes_per_sec / (1024.0 * 1024.0))
-    } else if bytes_per_sec >= 1024.0 {
-        format!("{:.0}K", bytes_per_sec / 1024.0)
-    } else {
-        format!("{bytes_per_sec:.0}")
+    format_speed_compact_with_unit(bytes_per_sec, SpeedUnit::Bytes)
+}
+
+/// Format speed into a compact string using the requested `SpeedUnit`.
+///
+/// `SpeedUnit::Bytes` uses binary units with uppercase suffixes (`K`, `M`, `G`).
+/// `SpeedUnit::Bits` uses decimal units with lowercase suffixes (`b`, `k`, `m`, `g`)
+/// so bits and bytes remain distinguishable in compact UI spaces.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn format_speed_compact_with_unit(bytes_per_sec: f64, unit: SpeedUnit) -> String {
+    match unit {
+        SpeedUnit::Bytes => {
+            if bytes_per_sec >= 1024.0 * 1024.0 * 1024.0 {
+                format!("{:.1}G", bytes_per_sec / (1024.0 * 1024.0 * 1024.0))
+            } else if bytes_per_sec >= 1024.0 * 1024.0 {
+                format!("{:.1}M", bytes_per_sec / (1024.0 * 1024.0))
+            } else if bytes_per_sec >= 1024.0 {
+                format!("{:.0}K", bytes_per_sec / 1024.0)
+            } else {
+                format!("{bytes_per_sec:.0}")
+            }
+        }
+        SpeedUnit::Bits => {
+            let bits_per_sec = bytes_per_sec * 8.0;
+            if bits_per_sec >= 1000.0 * 1000.0 * 1000.0 {
+                format!("{:.1}g", bits_per_sec / (1000.0 * 1000.0 * 1000.0))
+            } else if bits_per_sec >= 1000.0 * 1000.0 {
+                format!("{:.1}m", bits_per_sec / (1000.0 * 1000.0))
+            } else if bits_per_sec >= 1000.0 {
+                format!("{:.0}k", bits_per_sec / 1000.0)
+            } else {
+                format!("{bits_per_sec:.0}b")
+            }
+        }
     }
 }
 
@@ -263,10 +289,32 @@ mod tests {
 
     #[test]
     fn test_format_speed_compact() {
-        use super::format_speed_compact;
+        use super::{SpeedUnit, format_speed_compact, format_speed_compact_with_unit};
         assert_eq!(format_speed_compact(0.0), "0");
         assert_eq!(format_speed_compact(500.0), "500");
         assert_eq!(format_speed_compact(1500.0), "1K");
         assert_eq!(format_speed_compact(1_500_000.0), "1.4M");
+        assert_eq!(
+            format_speed_compact_with_unit(2_000_000_000.0, SpeedUnit::Bytes),
+            "1.9G"
+        );
+
+        assert_eq!(format_speed_compact_with_unit(0.0, SpeedUnit::Bits), "0b");
+        assert_eq!(
+            format_speed_compact_with_unit(100.0, SpeedUnit::Bits),
+            "800b"
+        );
+        assert_eq!(
+            format_speed_compact_with_unit(1000.0, SpeedUnit::Bits),
+            "8k"
+        );
+        assert_eq!(
+            format_speed_compact_with_unit(1_250_000.0, SpeedUnit::Bits),
+            "10.0m"
+        );
+        assert_eq!(
+            format_speed_compact_with_unit(250_000_000.0, SpeedUnit::Bits),
+            "2.0g"
+        );
     }
 }
