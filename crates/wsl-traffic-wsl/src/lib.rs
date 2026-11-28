@@ -105,29 +105,41 @@ pub fn parse_wsl_list_output(output: &str) -> Vec<WslDistroInfo> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.to_lowercase().contains("name") && trimmed.to_lowercase().contains("state") {
+        let clean_line = trimmed.strip_prefix('*').map_or(trimmed, str::trim);
+        let parts: Vec<&str> = clean_line.split_whitespace().collect();
+        if parts.len() < 3 {
             continue;
         }
-        let clean_line = if let Some(stripped) = trimmed.strip_prefix('*') {
-            stripped.trim()
-        } else {
-            trimmed
+        // Skip header rows on any Windows locale by requiring the final column to parse as a version number.
+        let Ok(version) = parts[parts.len() - 1].parse::<u32>() else {
+            continue;
         };
-        let parts: Vec<&str> = clean_line.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let name = parts[0].to_string();
-            let state = parts[1].to_lowercase();
-            let version_str = parts[2];
-            let version = version_str.parse::<u32>().unwrap_or(2);
-            let is_running = state.contains("running");
-            distros.push(WslDistroInfo {
-                name,
-                version,
-                is_running,
-            });
-        }
+        let name = parts[0].to_string();
+        let state = parts[1..parts.len() - 1].join(" ").to_lowercase();
+        let is_running = is_running_state(&state);
+        distros.push(WslDistroInfo {
+            name,
+            version,
+            is_running,
+        });
     }
     distros
+}
+
+fn is_running_state(state_lower: &str) -> bool {
+    const RUNNING_STATES: &[&str] = &[
+        "running",
+        "wird ausgeführt",
+        "en cours",
+        "en ejecución",
+        "em execução",
+        "in esecuzione",
+        "実行中",
+        "正在运行",
+        "실행 중",
+        "выполняется",
+    ];
+    RUNNING_STATES.iter().any(|s| state_lower.contains(s))
 }
 
 /// Get the expected path to the `.wslconfig` file in the user's home directory.
@@ -139,17 +151,15 @@ pub fn get_wslconfig_path() -> Option<PathBuf> {
         .map(|path| path.join(".wslconfig"))
 }
 
-/// Detect the active WSL configuration and installation status.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn detect_wsl() -> WslInfo {
+type WslConfigMap = HashMap<String, HashMap<String, String>>;
+
+fn read_wslconfig_and_mode() -> (Option<WslConfigMap>, String) {
     let wslconfig_path = get_wslconfig_path();
     let wslconfig_parsed = wslconfig_path.and_then(|path| parse_ini_file(path).ok());
 
     let mut networking_mode = "nat".to_string();
     if let Some(ref config) = wslconfig_parsed {
         if let Some(wsl2_sec) = config.get("wsl2") {
-            // Check case-sensitively or case-insensitively. Let's do case-insensitive search
             for (k, v) in wsl2_sec {
                 if k.to_lowercase() == "networkingmode" {
                     networking_mode = v.to_lowercase();
@@ -158,54 +168,139 @@ pub fn detect_wsl() -> WslInfo {
         }
     }
 
+    (wslconfig_parsed, networking_mode)
+}
+
+#[cfg(windows)]
+fn run_wsl_command(args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let mut cmd = Command::new("wsl.exe");
+    cmd.args(args);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let child = cmd.spawn().ok()?;
+    let (tx, rx) = mpsc::channel();
+    let child_id = child.id();
+
+    thread::spawn(move || {
+        let res = child.wait_with_output();
+        let _ = tx.send(res);
+    });
+
+    let output = if let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(5)) {
+        Some(out)
+    } else {
+        let _ = Command::new("taskkill.exe")
+            .args(["/F", "/PID", &child_id.to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+        None
+    }?;
+
+    if output.status.success() {
+        Some(decode_wsl_output(&output.stdout))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn is_wsl_exe_installed_cached() -> bool {
+    static WSL_EXE_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WSL_EXE_AVAILABLE.get_or_init(|| run_wsl_command(&["--status"]).is_some())
+}
+
+/// Lightweight WSL detection suitable for steady-state background polling.
+///
+/// Reads `.wslconfig` and the HKCU Lxss registry without spawning `wsl.exe` on every tick.
+/// Version metadata (`wsl_version`, `kernel_version`) is omitted (`None`); use [`detect_wsl`]
+/// when full diagnostic metadata is required.
+#[must_use]
+pub fn detect_wsl_fast() -> WslInfo {
+    let (wslconfig_parsed, networking_mode) = read_wslconfig_and_mode();
+
+    #[cfg(windows)]
+    {
+        let distributions: Vec<WslDistroInfo> =
+            wsl_traffic_windows::get_wsl_distros_from_registry()
+                .into_iter()
+                .map(|(name, version)| WslDistroInfo {
+                    name,
+                    version,
+                    is_running: false,
+                })
+                .collect();
+
+        let is_installed = !distributions.is_empty()
+            || wslconfig_parsed.is_some()
+            || is_wsl_exe_installed_cached();
+
+        WslInfo {
+            is_installed,
+            wsl_version: None,
+            kernel_version: None,
+            distributions,
+            networking_mode,
+            wslconfig_parsed,
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        mock_wsl_info(networking_mode, wslconfig_parsed)
+    }
+}
+
+#[cfg(not(windows))]
+fn mock_wsl_info(networking_mode: String, wslconfig_parsed: Option<WslConfigMap>) -> WslInfo {
+    // Mock data for development and testing on Linux
+    let distros = vec![
+        WslDistroInfo {
+            name: "Ubuntu".to_string(),
+            version: 2,
+            is_running: true,
+        },
+        WslDistroInfo {
+            name: "docker-desktop".to_string(),
+            version: 2,
+            is_running: true,
+        },
+        WslDistroInfo {
+            name: "docker-desktop-data".to_string(),
+            version: 2,
+            is_running: true,
+        },
+    ];
+    WslInfo {
+        is_installed: true,
+        wsl_version: Some("2.2.4.0".to_string()),
+        kernel_version: Some("5.15.153.1-2".to_string()),
+        distributions: distros,
+        networking_mode,
+        wslconfig_parsed,
+    }
+}
+
+/// Detect the active WSL configuration and installation status.
+#[must_use]
+pub fn detect_wsl() -> WslInfo {
+    let (wslconfig_parsed, networking_mode) = read_wslconfig_and_mode();
+
     // Run wsl.exe commands if on Windows
     #[cfg(windows)]
     {
-        use std::process::Command;
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let run_cmd = |args: &[&str]| -> Option<String> {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = Command::new("wsl.exe");
-            cmd.args(args);
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
-            let child = cmd.spawn().ok()?;
-            let (tx, rx) = mpsc::channel();
-            let child_id = child.id();
-
-            thread::spawn(move || {
-                let res = child.wait_with_output();
-                let _ = tx.send(res);
-            });
-
-            let output = if let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(5)) {
-                Some(out)
-            } else {
-                // Timeout or error: forcibly kill the child process
-                let _ = Command::new("taskkill.exe")
-                    .args(["/F", "/PID", &child_id.to_string()])
-                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                    .output();
-                None
-            }?;
-
-            if output.status.success() {
-                Some(decode_wsl_output(&output.stdout))
-            } else {
-                None
-            }
-        };
-
-        let ver_output = run_cmd(&["--version"]);
+        let ver_output = run_wsl_command(&["--version"]);
         let (wsl_version, kernel_version) =
             ver_output.map_or((None, None), |out| parse_wsl_version_output(&out));
 
-        let list_output = run_cmd(&["-l", "-v"]);
+        let list_output = run_wsl_command(&["-l", "-v"]);
         let distributions = list_output.map_or_else(
             || {
                 // Fallback to registry if command fails
@@ -236,32 +331,7 @@ pub fn detect_wsl() -> WslInfo {
 
     #[cfg(not(windows))]
     {
-        // Mock data for development and testing on Linux
-        let distros = vec![
-            WslDistroInfo {
-                name: "Ubuntu".to_string(),
-                version: 2,
-                is_running: true,
-            },
-            WslDistroInfo {
-                name: "docker-desktop".to_string(),
-                version: 2,
-                is_running: true,
-            },
-            WslDistroInfo {
-                name: "docker-desktop-data".to_string(),
-                version: 2,
-                is_running: true,
-            },
-        ];
-        WslInfo {
-            is_installed: true,
-            wsl_version: Some("2.2.4.0".to_string()),
-            kernel_version: Some("5.15.153.1-2".to_string()),
-            distributions: distros,
-            networking_mode,
-            wslconfig_parsed,
-        }
+        mock_wsl_info(networking_mode, wslconfig_parsed)
     }
 }
 
@@ -287,5 +357,78 @@ mod tests {
         assert_eq!(distros[0].version, 2);
         assert_eq!(distros[1].name, "docker-desktop");
         assert!(!distros[1].is_running);
+    }
+
+    #[test]
+    fn test_parse_wsl_list_output_localized() {
+        let german = "  NAME                   STATUS          VERSION\n* Ubuntu                 Wird ausgeführt 2\n  Debian                 Angehalten      2";
+        let de_distros = parse_wsl_list_output(german);
+        assert_eq!(de_distros.len(), 2);
+        assert_eq!(de_distros[0].name, "Ubuntu");
+        assert!(de_distros[0].is_running);
+        assert_eq!(de_distros[1].name, "Debian");
+        assert!(!de_distros[1].is_running);
+
+        let french = "  NOM                    ÉTAT                  VERSION\n* Ubuntu-24.04           En cours d'exécution  2\n  Alpine                 Arrêté                1";
+        let fr_distros = parse_wsl_list_output(french);
+        assert_eq!(fr_distros.len(), 2);
+        assert_eq!(fr_distros[0].name, "Ubuntu-24.04");
+        assert!(fr_distros[0].is_running);
+        assert_eq!(fr_distros[1].version, 1);
+        assert!(!fr_distros[1].is_running);
+    }
+
+    #[test]
+    fn test_parse_ini_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_path = std::env::temp_dir().join(format!(
+            "wslconfig_test_{}_{}.ini",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(
+            &temp_path,
+            "; comment\n# another comment\n[WSL2]\nnetworkingMode = mirrored\ndnsTunneling=true\n",
+        )
+        .unwrap();
+
+        let parsed = parse_ini_file(&temp_path).unwrap();
+        let wsl2 = parsed.get("wsl2").unwrap();
+        assert_eq!(
+            wsl2.get("networkingMode").map(String::as_str),
+            Some("mirrored")
+        );
+        assert_eq!(wsl2.get("dnsTunneling").map(String::as_str), Some("true"));
+
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn test_decode_wsl_output() {
+        // UTF-16LE with BOM
+        let mut little_endian = vec![0xFF, 0xFE];
+        for unit in "WSL".encode_utf16() {
+            little_endian.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_wsl_output(&little_endian), "WSL");
+
+        // UTF-16BE with BOM
+        let mut big_endian = vec![0xFE, 0xFF];
+        for unit in "WSL".encode_utf16() {
+            big_endian.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_wsl_output(&big_endian), "WSL");
+
+        // UTF-16LE without BOM (contains zero bytes)
+        let mut no_bom = Vec::new();
+        for unit in "OK".encode_utf16() {
+            no_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_wsl_output(&no_bom), "OK");
+
+        // Plain UTF-8
+        assert_eq!(decode_wsl_output(b"Ubuntu"), "Ubuntu");
     }
 }
