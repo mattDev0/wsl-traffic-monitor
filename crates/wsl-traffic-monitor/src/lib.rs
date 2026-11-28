@@ -246,7 +246,7 @@ impl NetworkProvider for SystemNetworkProvider {
     }
 
     fn detect_wsl(&self) -> WslInfo {
-        wsl_traffic_wsl::detect_wsl()
+        wsl_traffic_wsl::detect_wsl_fast()
     }
 
     fn detect_docker(&self, wsl_info: &WslInfo) -> DockerInfo {
@@ -266,6 +266,9 @@ pub struct WslTrafficMonitor<P: NetworkProvider = SystemNetworkProvider> {
     last_error: Option<String>,
     ticks_since_reclassify: usize,
     reclassify_interval_ticks: usize,
+    disconnected_retry_ticks: usize,
+    needs_immediate_redetect: bool,
+    max_sample_gap_secs: f64,
 }
 
 impl WslTrafficMonitor<SystemNetworkProvider> {
@@ -288,7 +291,10 @@ impl WslTrafficMonitor<SystemNetworkProvider> {
             confidence: MeasurementConfidence::High,
             last_error: None,
             ticks_since_reclassify: 0,
-            reclassify_interval_ticks: 10,
+            reclassify_interval_ticks: 30,
+            disconnected_retry_ticks: 5,
+            needs_immediate_redetect: false,
+            max_sample_gap_secs: 5.0,
         }
     }
 }
@@ -312,7 +318,10 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
             confidence: MeasurementConfidence::Unsupported,
             last_error: None,
             ticks_since_reclassify: 0,
-            reclassify_interval_ticks: 10,
+            reclassify_interval_ticks: 30,
+            disconnected_retry_ticks: 5,
+            needs_immediate_redetect: true,
+            max_sample_gap_secs: 5.0,
         }
     }
 
@@ -345,25 +354,50 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
         self.reclassify_interval_ticks = ticks;
     }
 
+    /// Set the maximum elapsed gap (in seconds) before a tick is treated as a sleep/resume jump.
+    pub fn set_max_sample_gap_secs(&mut self, secs: f64) {
+        self.max_sample_gap_secs = secs.max(5.0);
+    }
+
     /// Perform a single tick check, using the current system monotonic clock.
     pub fn tick(&mut self) -> TrafficSample {
-        self.tick_at(std::time::Instant::now())
+        self.tick_with_deltas().0
+    }
+
+    /// Perform a single tick check, returning both the rate sample and exact `(upload_bytes, download_bytes)` deltas.
+    pub fn tick_with_deltas(&mut self) -> (TrafficSample, u64, u64) {
+        self.tick_at_with_deltas(std::time::Instant::now())
     }
 
     /// Perform a single tick check, passing an explicit monotonic time (crucial for time-delta tests).
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn tick_at(&mut self, now: std::time::Instant) -> TrafficSample {
+        self.tick_at_with_deltas(now).0
+    }
+
+    /// Perform a single tick check at `now`, returning `(sample, upload_bytes, download_bytes)`.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn tick_at_with_deltas(&mut self, now: std::time::Instant) -> (TrafficSample, u64, u64) {
         let timestamp = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| "Unknown".to_string());
 
+        let zero_sample = |ts: String| TrafficSample {
+            upload_bytes_per_sec: 0.0,
+            download_bytes_per_sec: 0.0,
+            timestamp: ts,
+        };
+
         // Increment ticks since reclassification
         self.ticks_since_reclassify += 1;
 
-        // Check if we need to detect or redetect the target interface, or if reclassification is due
-        let need_reclassify = self.monitored_luid.is_none()
-            || self.state == MonitorState::Disconnected
-            || self.ticks_since_reclassify >= self.reclassify_interval_ticks;
+        let need_reclassify = if self.needs_immediate_redetect {
+            self.needs_immediate_redetect = false;
+            true
+        } else if self.monitored_luid.is_none() || self.state != MonitorState::Active {
+            self.ticks_since_reclassify >= self.disconnected_retry_ticks
+        } else {
+            self.ticks_since_reclassify >= self.reclassify_interval_ticks
+        };
 
         if need_reclassify {
             self.ticks_since_reclassify = 0;
@@ -373,11 +407,7 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
                     self.monitored_luid = Some(luid);
                     self.state = MonitorState::Active;
                     // First tick on new adapter reports 0.0 to establish baseline
-                    return TrafficSample {
-                        upload_bytes_per_sec: 0.0,
-                        download_bytes_per_sec: 0.0,
-                        timestamp,
-                    };
+                    return (zero_sample(timestamp), 0, 0);
                 }
             } else {
                 // No supported interface found
@@ -393,20 +423,12 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
                 self.last_counters = None;
                 self.last_time = None;
 
-                return TrafficSample {
-                    upload_bytes_per_sec: 0.0,
-                    download_bytes_per_sec: 0.0,
-                    timestamp,
-                };
+                return (zero_sample(timestamp), 0, 0);
             }
         }
 
         let Some(luid) = self.monitored_luid else {
-            return TrafficSample {
-                upload_bytes_per_sec: 0.0,
-                download_bytes_per_sec: 0.0,
-                timestamp,
-            };
+            return (zero_sample(timestamp), 0, 0);
         };
 
         let Ok(new_counters) = self.provider.get_interface_counters(luid) else {
@@ -415,15 +437,13 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
             self.monitored_luid = None;
             self.last_counters = None;
             self.last_time = None;
+            self.needs_immediate_redetect = true;
+            self.ticks_since_reclassify = 0;
             self.last_error = Some(format!(
                 "Failed to query interface counters for LUID {luid}"
             ));
 
-            return TrafficSample {
-                upload_bytes_per_sec: 0.0,
-                download_bytes_per_sec: 0.0,
-                timestamp,
-            };
+            return (zero_sample(timestamp), 0, 0);
         };
         self.last_error = None;
 
@@ -431,26 +451,18 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
             // First sample establishing the baseline
             self.last_counters = Some(new_counters);
             self.last_time = Some(now);
-            return TrafficSample {
-                upload_bytes_per_sec: 0.0,
-                download_bytes_per_sec: 0.0,
-                timestamp,
-            };
+            return (zero_sample(timestamp), 0, 0);
         };
 
         let last_time = self.last_time.unwrap_or(now);
         let duration = now.duration_since(last_time);
         let duration_secs = duration.as_secs_f64();
 
-        // 1. Detect sleep/resume or extremely long delay (> 5 seconds)
-        if duration_secs > 5.0 {
+        // 1. Detect sleep/resume or extremely long delay
+        if duration_secs > self.max_sample_gap_secs {
             self.last_counters = Some(new_counters);
             self.last_time = Some(now);
-            return TrafficSample {
-                upload_bytes_per_sec: 0.0,
-                download_bytes_per_sec: 0.0,
-                timestamp,
-            };
+            return (zero_sample(timestamp), 0, 0);
         }
 
         // 2. Detect counter reset (negative deltas)
@@ -459,30 +471,27 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
         {
             self.last_counters = Some(new_counters);
             self.last_time = Some(now);
-            return TrafficSample {
-                upload_bytes_per_sec: 0.0,
-                download_bytes_per_sec: 0.0,
-                timestamp,
-            };
+            return (zero_sample(timestamp), 0, 0);
         }
 
-        // 3. Compute rates
+        // 3. Compute exact byte deltas and rates
         let bytes_sent_delta = new_counters.bytes_sent - last_counters.bytes_sent;
         let bytes_recv_delta = new_counters.bytes_recv - last_counters.bytes_recv;
 
-        let (upload_rate, download_rate) = if duration_secs > 0.0 {
-            let sent_rate = bytes_sent_delta as f64 / duration_secs;
-            let recv_rate = bytes_recv_delta as f64 / duration_secs;
+        let (upload_bytes, download_bytes) = if self.networking_mode == "mirrored" {
+            // Mirrored mode: Host sent = Upload, Host recv = Download
+            (bytes_sent_delta, bytes_recv_delta)
+        } else {
+            // NAT mode: virtual interface (inverted directions)
+            // Host sent = Download, Host recv = Upload
+            (bytes_recv_delta, bytes_sent_delta)
+        };
 
-            if self.networking_mode == "mirrored" {
-                // Mirrored mode: sharing host physical interface
-                // Host sent = Upload, Host recv = Download
-                (sent_rate, recv_rate)
-            } else {
-                // NAT mode: virtual interface (inverted directions)
-                // Host sent = Download, Host recv = Upload
-                (recv_rate, sent_rate)
-            }
+        let (upload_rate, download_rate) = if duration_secs > 0.0 {
+            (
+                upload_bytes as f64 / duration_secs,
+                download_bytes as f64 / duration_secs,
+            )
         } else {
             (0.0, 0.0)
         };
@@ -490,11 +499,15 @@ impl<P: NetworkProvider> WslTrafficMonitor<P> {
         self.last_counters = Some(new_counters);
         self.last_time = Some(now);
 
-        TrafficSample {
-            upload_bytes_per_sec: upload_rate,
-            download_bytes_per_sec: download_rate,
-            timestamp,
-        }
+        (
+            TrafficSample {
+                upload_bytes_per_sec: upload_rate,
+                download_bytes_per_sec: download_rate,
+                timestamp,
+            },
+            upload_bytes,
+            download_bytes,
+        )
     }
 
     #[allow(clippy::if_not_else)]
@@ -633,6 +646,7 @@ pub struct MonitorStateSnapshot {
 pub struct WslTrafficMonitorService<P: NetworkProvider = SystemNetworkProvider> {
     monitor: std::sync::Arc<std::sync::Mutex<WslTrafficMonitor<P>>>,
     state: std::sync::Arc<std::sync::RwLock<MonitorStateSnapshot>>,
+    poll_interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     active_monitor: Option<ActiveMonitor>,
 }
 
@@ -667,8 +681,27 @@ impl<P: NetworkProvider> WslTrafficMonitorService<P> {
                 WslTrafficMonitor::new_with_provider(provider),
             )),
             state: std::sync::Arc::new(std::sync::RwLock::new(initial_snapshot)),
+            poll_interval_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1000)),
             active_monitor: None,
         }
+    }
+
+    /// Update the background polling interval dynamically while running.
+    pub fn set_poll_interval(&self, interval: std::time::Duration) {
+        let clamped_ms = u64::try_from(interval.as_millis())
+            .unwrap_or(wsl_traffic_storage::MAX_POLL_INTERVAL_MS)
+            .clamp(
+                wsl_traffic_storage::MIN_POLL_INTERVAL_MS,
+                wsl_traffic_storage::MAX_POLL_INTERVAL_MS,
+            );
+        self.poll_interval_ms
+            .store(clamped_ms, std::sync::atomic::Ordering::Relaxed);
+        let max_gap = 5.0_f64.max(std::time::Duration::from_millis(clamped_ms).as_secs_f64() * 3.0);
+        let mut m = match self.monitor.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        m.set_max_sample_gap_secs(max_gap);
     }
 
     /// Start background polling at the specified interval.
@@ -680,20 +713,37 @@ impl<P: NetworkProvider> WslTrafficMonitorService<P> {
             return Err(MonitorError::AlreadyRunning);
         }
 
+        // Allow callers/tests with fast intervals (< 250ms) to still run at their requested rate,
+        // while keeping the sleep-gap threshold >= 5.0s and >= 3 * interval.
+        let ms = u64::try_from(interval.as_millis()).unwrap_or(1000).max(1);
+        self.poll_interval_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut m = match self.monitor.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            m.set_max_sample_gap_secs(5.0_f64.max(interval.as_secs_f64() * 3.0));
+        }
+
         let monitor = self.monitor.clone();
         let state = self.state.clone();
+        let poll_interval_ms = self.poll_interval_ms.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
 
         let handle = std::thread::spawn(move || {
             loop {
-                if stop_rx.recv_timeout(interval).is_ok() {
+                let current_interval = std::time::Duration::from_millis(
+                    poll_interval_ms.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                if stop_rx.recv_timeout(current_interval).is_ok() {
                     break;
                 }
                 let mut m = match monitor.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                let sample = m.tick();
+                let (sample, up_bytes, down_bytes) = m.tick_with_deltas();
                 let status = m.state();
                 let confidence = m.confidence();
                 let error_state = m.last_error();
@@ -708,11 +758,7 @@ impl<P: NetworkProvider> WslTrafficMonitorService<P> {
                     };
                 }
 
-                // Record usage history
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let up_bytes = (sample.upload_bytes_per_sec * interval.as_secs_f64()) as u64;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let down_bytes = (sample.download_bytes_per_sec * interval.as_secs_f64()) as u64;
+                // Record exact counter byte deltas to history
                 let _ = wsl_traffic_storage::record_usage(up_bytes, down_bytes);
             }
             // Flush any remaining history when loop exits
@@ -1638,5 +1684,225 @@ mod tests {
         let sample5 = monitor.tick_at(base_instant + std::time::Duration::from_secs(4));
         assert_eq!(sample5.download_bytes_per_sec, 1000.0);
         assert_eq!(sample5.upload_bytes_per_sec, 2000.0);
+    }
+
+    #[test]
+    fn test_tick_with_deltas_exact_bytes() {
+        let base_instant = std::time::Instant::now();
+        let wsl_info = WslInfo {
+            is_installed: true,
+            wsl_version: Some("2.0.0".to_string()),
+            kernel_version: None,
+            distributions: vec![],
+            networking_mode: "nat".to_string(),
+            wslconfig_parsed: None,
+        };
+        let docker_info = DockerInfo {
+            is_installed: false,
+            has_docker_desktop_distro: false,
+            has_docker_desktop_data_distro: false,
+            running_processes: vec![],
+        };
+        let adapter = AdapterInfo {
+            luid: 100,
+            if_index: 1,
+            guid: "guid".to_string(),
+            alias: "alias".to_string(),
+            friendly_name: "vEthernet (WSL)".to_string(),
+            description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+            if_type: 6,
+            oper_status: 1,
+            mac_address: "mac".to_string(),
+            mtu: 1500,
+            link_speed: 100_000,
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+            bytes_sent: 1000,
+            bytes_recv: 2000,
+            packets_sent: 0,
+            packets_recv: 0,
+        };
+        let mut counters_map = std::collections::HashMap::new();
+        counters_map.insert(
+            100,
+            wsl_traffic_windows::RawInterfaceCounters {
+                bytes_sent: 1000,
+                bytes_recv: 2000,
+                packets_sent: 0,
+                packets_recv: 0,
+            },
+        );
+        let provider = MockNetworkProvider {
+            adapters: std::sync::Mutex::new(vec![adapter]),
+            counters: std::sync::Mutex::new(counters_map),
+            wsl_info: std::sync::Mutex::new(wsl_info),
+            docker_info: std::sync::Mutex::new(docker_info),
+        };
+        let mut monitor = WslTrafficMonitor::new_with_provider(provider);
+
+        let (_, up0, down0) = monitor.tick_at_with_deltas(base_instant);
+        assert_eq!((up0, down0), (0, 0));
+
+        {
+            let mut c = monitor.provider.counters.lock().unwrap();
+            c.insert(
+                100,
+                wsl_traffic_windows::RawInterfaceCounters {
+                    bytes_sent: 1777, // +777 download in NAT
+                    bytes_recv: 2333, // +333 upload in NAT
+                    packets_sent: 0,
+                    packets_recv: 0,
+                },
+            );
+        }
+
+        let (sample, up1, down1) =
+            monitor.tick_at_with_deltas(base_instant + std::time::Duration::from_millis(1350));
+        assert_eq!(up1, 333);
+        assert_eq!(down1, 777);
+        assert!((sample.upload_bytes_per_sec - (333.0 / 1.35)).abs() < 1e-6);
+        assert!((sample.download_bytes_per_sec - (777.0 / 1.35)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_disconnected_backoff_skips_redundant_redetects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEmptyProvider {
+            detect_wsl_calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl NetworkProvider for CountingEmptyProvider {
+            fn get_adapters(&self) -> Result<Vec<AdapterInfo>, MonitorError> {
+                Ok(Vec::new())
+            }
+
+            fn get_interface_counters(
+                &self,
+                luid: u64,
+            ) -> Result<wsl_traffic_windows::RawInterfaceCounters, MonitorError> {
+                Err(MonitorError::Windows(
+                    wsl_traffic_windows::WindowsError::GetIfEntry2Failed { luid, code: 2 },
+                ))
+            }
+
+            fn detect_wsl(&self) -> WslInfo {
+                self.detect_wsl_calls.fetch_add(1, Ordering::SeqCst);
+                WslInfo {
+                    is_installed: true,
+                    wsl_version: None,
+                    kernel_version: None,
+                    distributions: vec![],
+                    networking_mode: "nat".to_string(),
+                    wslconfig_parsed: None,
+                }
+            }
+
+            fn detect_docker(&self, _wsl_info: &WslInfo) -> DockerInfo {
+                DockerInfo {
+                    is_installed: false,
+                    has_docker_desktop_distro: false,
+                    has_docker_desktop_data_distro: false,
+                    running_processes: vec![],
+                }
+            }
+        }
+
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut monitor = WslTrafficMonitor::new_with_provider(CountingEmptyProvider {
+            detect_wsl_calls: calls.clone(),
+        });
+        let base = std::time::Instant::now();
+
+        // Tick 1 probes once
+        let _ = monitor.tick_at(base);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Ticks 2..=5 skip probing due to backoff
+        for i in 1..=4 {
+            let _ = monitor.tick_at(base + std::time::Duration::from_secs(i));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Tick 6 probes again
+        let _ = monitor.tick_at(base + std::time::Duration::from_secs(5));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_custom_sleep_threshold_allows_long_poll_interval() {
+        let base_instant = std::time::Instant::now();
+        let wsl_info = WslInfo {
+            is_installed: true,
+            wsl_version: Some("2.0.0".to_string()),
+            kernel_version: None,
+            distributions: vec![],
+            networking_mode: "nat".to_string(),
+            wslconfig_parsed: None,
+        };
+        let docker_info = DockerInfo {
+            is_installed: false,
+            has_docker_desktop_distro: false,
+            has_docker_desktop_data_distro: false,
+            running_processes: vec![],
+        };
+        let adapter = AdapterInfo {
+            luid: 100,
+            if_index: 1,
+            guid: "guid".to_string(),
+            alias: "alias".to_string(),
+            friendly_name: "vEthernet (WSL)".to_string(),
+            description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+            if_type: 6,
+            oper_status: 1,
+            mac_address: "mac".to_string(),
+            mtu: 1500,
+            link_speed: 100_000,
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+            bytes_sent: 1000,
+            bytes_recv: 2000,
+            packets_sent: 0,
+            packets_recv: 0,
+        };
+        let mut counters_map = std::collections::HashMap::new();
+        counters_map.insert(
+            100,
+            wsl_traffic_windows::RawInterfaceCounters {
+                bytes_sent: 1000,
+                bytes_recv: 2000,
+                packets_sent: 0,
+                packets_recv: 0,
+            },
+        );
+        let provider = MockNetworkProvider {
+            adapters: std::sync::Mutex::new(vec![adapter]),
+            counters: std::sync::Mutex::new(counters_map),
+            wsl_info: std::sync::Mutex::new(wsl_info),
+            docker_info: std::sync::Mutex::new(docker_info),
+        };
+        let mut monitor = WslTrafficMonitor::new_with_provider(provider);
+        monitor.set_max_sample_gap_secs(30.0);
+
+        let _ = monitor.tick_at(base_instant);
+        {
+            let mut c = monitor.provider.counters.lock().unwrap();
+            c.insert(
+                100,
+                wsl_traffic_windows::RawInterfaceCounters {
+                    bytes_sent: 11_000,
+                    bytes_recv: 22_000,
+                    packets_sent: 0,
+                    packets_recv: 0,
+                },
+            );
+        }
+
+        let (sample, up, down) =
+            monitor.tick_at_with_deltas(base_instant + std::time::Duration::from_secs(10));
+        assert_eq!(down, 10_000);
+        assert_eq!(up, 20_000);
+        assert_eq!(sample.download_bytes_per_sec, 1000.0);
+        assert_eq!(sample.upload_bytes_per_sec, 2000.0);
     }
 }
