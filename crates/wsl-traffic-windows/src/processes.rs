@@ -39,7 +39,11 @@ pub fn get_running_docker_processes() -> Vec<String> {
 
                             for target in &target_processes {
                                 if exe_lower == *target {
-                                    running.push(exe_name.clone());
+                                    if !running.iter().any(|existing: &String| {
+                                        existing.eq_ignore_ascii_case(&exe_name)
+                                    }) {
+                                        running.push(exe_name.clone());
+                                    }
                                     break;
                                 }
                             }
@@ -53,6 +57,7 @@ pub fn get_running_docker_processes() -> Vec<String> {
                 }
             }
         }
+        running.sort_by_key(|s| s.to_lowercase());
         running
     }
     #[cfg(not(windows))]

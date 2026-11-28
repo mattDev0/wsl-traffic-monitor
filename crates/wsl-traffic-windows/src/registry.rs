@@ -165,6 +165,31 @@ pub mod win {
     }
 }
 
+/// Format a Windows version string from registry fields, normalizing `Windows 10` to
+/// `Windows 11` when the build number is `22000` or higher.
+#[must_use]
+pub fn format_windows_version(
+    product_name: &str,
+    current_build: &str,
+    display_version: &str,
+) -> String {
+    let is_win11_build = current_build
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|build| build >= 22_000);
+    let normalized_name = if is_win11_build && product_name.contains("Windows 10") {
+        product_name.replace("Windows 10", "Windows 11")
+    } else {
+        product_name.to_string()
+    };
+
+    if display_version.is_empty() {
+        format!("{normalized_name} (Build {current_build})")
+    } else {
+        format!("{normalized_name} Version {display_version} (Build {current_build})")
+    }
+}
+
 /// Retrieve the Windows OS version details from the registry.
 #[must_use]
 pub fn get_windows_version() -> String {
@@ -179,11 +204,7 @@ pub fn get_windows_version() -> String {
         let display_version = win::query_reg_string(HKEY_LOCAL_MACHINE, subkey, "DisplayVersion")
             .unwrap_or_else(|| "".to_string());
 
-        if display_version.is_empty() {
-            format!("{product_name} (Build {current_build})")
-        } else {
-            format!("{product_name} Version {display_version} (Build {current_build})")
-        }
+        format_windows_version(&product_name, &current_build, &display_version)
     }
     #[cfg(not(windows))]
     {

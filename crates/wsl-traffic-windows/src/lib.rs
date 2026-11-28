@@ -28,8 +28,8 @@ pub use adapters::{RawInterfaceCounters, get_adapters, get_interface_counters};
 pub use error::WindowsError;
 pub use processes::get_running_docker_processes;
 pub use registry::{
-    get_windows_version, get_wsl_distros_from_registry, is_autostart_enabled,
-    is_docker_desktop_installed, is_elevated, set_autostart,
+    format_windows_version, get_windows_version, get_wsl_distros_from_registry,
+    is_autostart_enabled, is_docker_desktop_installed, is_elevated, set_autostart,
 };
 
 /// Returns whether this build target is Windows.
@@ -71,5 +71,21 @@ mod tests {
     #[test]
     fn test_is_autostart_enabled() {
         let _enabled = is_autostart_enabled();
+    }
+
+    #[test]
+    fn test_format_windows_version_win11_normalization() {
+        assert_eq!(
+            format_windows_version("Windows 10 Pro", "26300", "24H2"),
+            "Windows 11 Pro Version 24H2 (Build 26300)"
+        );
+        assert_eq!(
+            format_windows_version("Windows 10 Home", "22000", ""),
+            "Windows 11 Home (Build 22000)"
+        );
+        assert_eq!(
+            format_windows_version("Windows 10 Pro", "19045", "22H2"),
+            "Windows 10 Pro Version 22H2 (Build 19045)"
+        );
     }
 }
