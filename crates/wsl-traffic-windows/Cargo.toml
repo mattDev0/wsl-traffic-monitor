@@ -9,7 +9,6 @@ description = "Windows platform boundary for WSL Traffic Monitor."
 
 [dependencies]
 thiserror.workspace = true
-tracing.workspace = true
 wsl-traffic-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]

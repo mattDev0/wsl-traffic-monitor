@@ -11,9 +11,10 @@ description = "WSL discovery and configuration boundary for WSL Traffic Monitor.
 directories.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-toml.workspace = true
 wsl-traffic-core.workspace = true
-wsl-traffic-windows = { path = "../wsl-traffic-windows" }
+
+[target.'cfg(windows)'.dependencies]
+wsl-traffic-windows.workspace = true
 
 [lints]
 workspace = true

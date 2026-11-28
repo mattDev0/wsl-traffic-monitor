@@ -1514,8 +1514,9 @@ mod tests {
 
         // Verify history was written!
         let hourly = wsl_traffic_storage::get_hourly_history(10).unwrap();
-        assert!(!hourly.is_empty());
-        let (key, up, down) = &hourly[0];
+        let (key, up, down) = hourly
+            .first()
+            .expect("expected at least one hourly history entry");
         assert!(key.starts_with("hourly:"));
         assert_eq!(*up, 1000);
         assert_eq!(*down, 2000);

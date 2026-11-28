@@ -9,7 +9,6 @@ description = "Future protocol types for optional WSL guest helpers."
 
 [dependencies]
 serde.workspace = true
-wsl-traffic-core.workspace = true
 
 [lints]
 workspace = true

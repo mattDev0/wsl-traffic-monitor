@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn test_get_windows_version() {
         let ver = get_windows_version();
-        assert!(!ver.is_empty());
+        assert_ne!(ver, "");
     }
 
     #[test]
