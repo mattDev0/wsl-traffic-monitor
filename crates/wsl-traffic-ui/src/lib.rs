@@ -2,12 +2,15 @@
 
 #![deny(missing_docs)]
 
+mod chart_math;
 pub mod error;
 mod icon_math;
 
 pub use error::UiError;
 use wsl_traffic_monitor::NetworkProvider;
 
+#[cfg(windows)]
+mod win_history;
 #[cfg(windows)]
 mod win_overlay;
 #[cfg(windows)]

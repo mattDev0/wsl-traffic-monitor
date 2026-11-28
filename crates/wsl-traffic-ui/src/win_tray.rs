@@ -28,14 +28,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
-use wsl_traffic_core::{format_speed, format_speed_compact_with_unit};
+use wsl_traffic_core::{SpeedUnit, format_speed, format_speed_compact_with_unit};
 use wsl_traffic_monitor::{MonitorState, NetworkProvider, WslTrafficMonitorService};
 
-use crate::{icon_math, win_overlay};
-use std::fmt::Write as _;
+use crate::{icon_math, win_history, win_overlay};
 
 const WM_TRAY_ICON: u32 = WM_USER + 1;
 const WM_OVERLAY_RBUTTONUP: u32 = WM_USER + 2;
+const WM_OVERLAY_OPEN_HISTORY: u32 = WM_USER + 3;
 const ID_TRAY_TITLE: usize = 1000;
 const ID_TRAY_STATUS: usize = 1001;
 const ID_TRAY_DOWNLOAD: usize = 1002;
@@ -47,6 +47,8 @@ const ID_TRAY_HISTORY: usize = 1007;
 const ID_TRAY_SETTINGS: usize = 1008;
 const ID_TRAY_TOGGLE_OVERLAY: usize = 1009;
 const ID_TRAY_LOCK_OVERLAY: usize = 1010;
+const ID_TRAY_TOGGLE_UNITS: usize = 1011;
+const ID_TRAY_RESET_OVERLAY_POS: usize = 1012;
 const TRAY_TIMER_ID: usize = 1;
 
 static WM_TASKBARCREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -197,7 +199,7 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
                 let _ = DestroyWindow(hwnd);
             }
         } else if control_id == ID_TRAY_HISTORY {
-            show_history(hwnd);
+            win_history::open_history_window(hwnd);
         } else if control_id == ID_TRAY_SETTINGS {
             open_settings(hwnd, &self.settings);
         } else if control_id == ID_TRAY_DIAGNOSTICS {
@@ -219,12 +221,31 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
             if let Some(overlay_hwnd) = self.hwnd_overlay {
                 win_overlay::update_overlay_snapshot(overlay_hwnd, self.service.get_snapshot());
             }
+        } else if control_id == ID_TRAY_TOGGLE_UNITS {
+            if let Ok(mut ts) = self.settings.lock() {
+                ts.settings.speed_unit = match ts.settings.speed_unit {
+                    SpeedUnit::Bytes => SpeedUnit::Bits,
+                    SpeedUnit::Bits => SpeedUnit::Bytes,
+                };
+                ts.save();
+            }
+            self.on_timer(hwnd);
+        } else if control_id == ID_TRAY_RESET_OVERLAY_POS {
+            if let Ok(mut ts) = self.settings.lock() {
+                ts.settings.overlay_x = None;
+                ts.settings.overlay_y = None;
+                ts.save();
+            }
+            if let Some(overlay_hwnd) = self.hwnd_overlay {
+                win_overlay::reset_overlay_position(overlay_hwnd);
+            }
         }
     }
 
     #[allow(unsafe_code)]
     fn on_destroy(&mut self, _hwnd: HWND) {
         let _ = wsl_traffic_storage::flush_history();
+        win_history::close_history_window();
         if let Some(overlay_hwnd) = self.hwnd_overlay.take() {
             unsafe {
                 let _ = DestroyWindow(overlay_hwnd);
@@ -244,6 +265,7 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
     #[allow(unsafe_code)]
     fn on_end_session(&mut self, hwnd: HWND) {
         let _ = wsl_traffic_storage::flush_history();
+        win_history::close_history_window();
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -372,6 +394,10 @@ unsafe extern "system" fn WndProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             LRESULT(0)
         }
+        WM_OVERLAY_OPEN_HISTORY => {
+            win_history::open_history_window(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             TRAY_STATE.with(|state| {
                 if let Ok(mut guard) = state.try_borrow_mut() {
@@ -461,7 +487,7 @@ fn copy_wide(dst: &mut [u16], text: &str) {
 /// tray icon itself is rendered per tick by `create_speed_icon`. The fallback keeps
 /// the UI usable if the executable was built without embedded resources.
 #[allow(unsafe_code)]
-fn load_app_icon(instance: windows::Win32::Foundation::HINSTANCE) -> HICON {
+pub(crate) fn load_app_icon(instance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     unsafe {
         LoadIconW(Some(instance), PCWSTR(IDI_APP_ICON as *const u16))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
@@ -765,6 +791,30 @@ fn show_context_menu<P: NetworkProvider>(
             PCWSTR(lock_wide.as_ptr()),
         );
 
+        let reset_pos_wide: Vec<u16> = "Reset Overlay Position"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            ID_TRAY_RESET_OVERLAY_POS,
+            PCWSTR(reset_pos_wide.as_ptr()),
+        );
+
+        let units_text = if settings.speed_unit == SpeedUnit::Bits {
+            "✓ Use Bits (Mbps)"
+        } else {
+            "Use Bits (Mbps)"
+        };
+        let units_wide: Vec<u16> = units_text.encode_utf16().chain(Some(0)).collect();
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            ID_TRAY_TOGGLE_UNITS,
+            PCWSTR(units_wide.as_ptr()),
+        );
+
         let settings_wide: Vec<u16> = "Settings...".encode_utf16().chain(Some(0)).collect();
         let _ = AppendMenuW(
             hmenu,
@@ -1002,48 +1052,6 @@ fn show_message_box(hwnd: HWND, message: &str, title: &str, is_error: bool) {
             flags,
         );
     }
-}
-
-fn show_history(hwnd: HWND) {
-    let _ = wsl_traffic_storage::flush_history();
-    let mut msg = String::new();
-
-    let format_bytes = |bytes: f64| -> String {
-        const KB: f64 = 1024.0;
-        const MB: f64 = KB * 1024.0;
-        const GB: f64 = MB * 1024.0;
-        const TB: f64 = GB * 1024.0;
-        if bytes >= TB {
-            format!("{:.2} TB", bytes / TB)
-        } else if bytes >= GB {
-            format!("{:.2} GB", bytes / GB)
-        } else if bytes >= MB {
-            format!("{:.2} MB", bytes / MB)
-        } else if bytes >= KB {
-            format!("{:.2} KB", bytes / KB)
-        } else {
-            format!("{bytes} B")
-        }
-    };
-
-    match wsl_traffic_storage::get_daily_history(7) {
-        Ok(history) if !history.is_empty() => {
-            for (date, up, down) in history {
-                let date_str = if date.len() >= 14 {
-                    format!("{}-{}-{}", &date[6..10], &date[10..12], &date[12..14])
-                } else {
-                    date.clone()
-                };
-                let up_str = format_bytes(up as f64);
-                let down_str = format_bytes(down as f64);
-                let _ = writeln!(msg, "{date_str}: Up {up_str}, Down {down_str}");
-            }
-        }
-        _ => {
-            msg.push_str("No history available yet.");
-        }
-    }
-    show_message_box(hwnd, &msg, "Usage History (Last 7 Days)", false);
 }
 
 #[allow(unsafe_code)]

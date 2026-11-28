@@ -325,6 +325,31 @@ fn open_or_recover_db(path: &PathBuf) -> Result<Database, StorageError> {
     }
 }
 
+/// Return the current UTC key used in the hourly history table (`hourly:YYYYMMDDHH`).
+#[must_use]
+pub fn current_hourly_key() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "hourly:{:04}{:02}{:02}{:02}",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour()
+    )
+}
+
+/// Return the current UTC key used in the daily history table (`daily:YYYYMMDD`).
+#[must_use]
+pub fn current_daily_key() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "daily:{:04}{:02}{:02}",
+        now.year(),
+        now.month() as u8,
+        now.day()
+    )
+}
+
 fn flush_to_db(up: u64, down: u64) -> Result<(), StorageError> {
     if up == 0 && down == 0 {
         return Ok(());
@@ -346,20 +371,8 @@ fn flush_to_db(up: u64, down: u64) -> Result<(), StorageError> {
     let db = open_or_recover_db(&db_path)?;
     let write_txn = db.begin_write()?;
 
-    let now = time::OffsetDateTime::now_utc();
-    let hour_key = format!(
-        "hourly:{:04}{:02}{:02}{:02}",
-        now.year(),
-        now.month() as u8,
-        now.day(),
-        now.hour()
-    );
-    let day_key = format!(
-        "daily:{:04}{:02}{:02}",
-        now.year(),
-        now.month() as u8,
-        now.day()
-    );
+    let hour_key = current_hourly_key();
+    let day_key = current_daily_key();
 
     {
         // 1. Update hourly table
