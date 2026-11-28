@@ -1,6 +1,6 @@
 # WSL Traffic Monitor
 
-![wsl-traffic-monitor screenshot](docs/assets/screenshot.png)
+![WSL Traffic Monitor floating HUD and Usage History window on Windows 11](docs/assets/screenshot.png)
 
 WSL Traffic Monitor is a lightweight native Windows application for measuring WSL2 network traffic and showing real-time upload/download speeds in a system tray icon and floating HUD overlay.
 
@@ -9,7 +9,7 @@ WSL Traffic Monitor is a lightweight native Windows application for measuring WS
 - **Native Tray & Dynamic Speed Icon**: Renders live download/upload rates with per-pixel alpha directly in the Windows notification area, with left-click overlay toggle and right-click controls.
 - **Windows 11 Dark-Glass Floating HUD**: Compact, draggable, Per-Monitor V2 DPI-aware overlay with rounded corners, live 48-sample dual-series sparkline, confidence status badge, and double-click shortcut to history.
 - **Native Dark-Mode Usage History**: Dedicated Usage History window backed by `redb` with **Daily (7d)** and **Hourly (24h)** views, summary cards, and proportional breakdown bars.
-- **Accurate NAT Isolation**: Polls the WSL2 Hyper-V virtual adapter directly via IP Helper `GetIfEntry2` (0% rounded CPU, ~2.2 MB working set observed on Windows 11).
+- **Accurate NAT Isolation**: Polls the WSL2 Hyper-V virtual adapter directly via IP Helper `GetIfEntry2` (0% rounded CPU and ~2-3 MB private memory, ~18 MB working set, observed on Windows 11).
 - **Read-Only `.wslconfig` Safety**: Explicitly detects `mirrored`, `virtioproxy`, and `none` networking modes as `[UNSUPPORTED]` without ever modifying user configuration.
 - **Diagnostics Export & CLI**: Export sanitized host/WSL/Docker/adapter diagnostics as text (`-d`) or JSON (`-j`).
 
@@ -22,7 +22,7 @@ WSL Traffic Monitor is a lightweight native Windows application for measuring WS
 
 ## Demo
 
-![demo](docs/assets/demo.gif)
+![Floating HUD updating live during a WSL download](docs/assets/demo.gif)
 
 ## Installation
 
