@@ -92,8 +92,15 @@ fn main() {
         handle
     };
 
-    let settings = wsl_traffic_storage::load_settings();
-    let _ = wsl_traffic_windows::set_autostart(settings.run_at_startup);
+    let settings = if let Some(loaded) = wsl_traffic_storage::load_settings_if_exists() {
+        let _ = wsl_traffic_windows::set_autostart(loaded.run_at_startup);
+        loaded
+    } else {
+        wsl_traffic_storage::UserSettings {
+            run_at_startup: wsl_traffic_windows::is_autostart_enabled(),
+            ..Default::default()
+        }
+    };
     let mut service = wsl_traffic_monitor::WslTrafficMonitorService::new();
 
     // Start background sampling at config interval (default: 1000ms)

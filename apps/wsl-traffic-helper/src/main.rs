@@ -25,7 +25,9 @@ fn main() {
                 let resp = AgentResponse::Error {
                     message: format!("Invalid JSON request: {e}"),
                 };
-                let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap());
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = writeln!(stdout, "{json}");
+                }
                 let _ = stdout.flush();
                 continue;
             }
@@ -36,7 +38,9 @@ fn main() {
             AgentRequest::QueryMetadata => AgentResponse::Ok(handle_query_metadata()),
         };
 
-        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+        if let Ok(json) = serde_json::to_string(&response) {
+            let _ = writeln!(stdout, "{json}");
+        }
         let _ = stdout.flush();
     }
 }
