@@ -39,7 +39,7 @@ use crate::chart_math::{format_bytes_human, format_history_key, summarize_histor
 use crate::win_tray::load_app_icon;
 
 const BASE_HISTORY_WIDTH: i32 = 500;
-const BASE_HISTORY_HEIGHT: i32 = 420;
+const BASE_HISTORY_HEIGHT: i32 = 460;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryTab {
@@ -90,8 +90,8 @@ fn decode_mouse_pos(lparam: LPARAM) -> (i32, i32) {
 
 fn load_history_rows() -> (HistoryRows, HistoryRows) {
     let _ = wsl_traffic_storage::flush_history();
-    let daily = wsl_traffic_storage::get_daily_history(7).unwrap_or_default();
-    let hourly = wsl_traffic_storage::get_hourly_history(24).unwrap_or_default();
+    let daily = wsl_traffic_storage::get_recent_daily_history(7).unwrap_or_default();
+    let hourly = wsl_traffic_storage::get_recent_hourly_history(24).unwrap_or_default();
     (daily, hourly)
 }
 
@@ -669,17 +669,52 @@ fn paint_history(hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
 
             let max_rows = match s.active_tab {
                 HistoryTab::Daily => 7usize,
-                HistoryTab::Hourly => 10usize,
+                HistoryTab::Hourly => 12usize,
             };
+
+            let section_title = match s.active_tab {
+                HistoryTab::Daily => "DAILY BREAKDOWN (LAST 7 DAYS)".to_string(),
+                HistoryTab::Hourly => {
+                    if rows.len() <= max_rows {
+                        "HOURLY BREAKDOWN (LAST 24H)".to_string()
+                    } else {
+                        format!(
+                            "HOURLY BREAKDOWN (LAST 24H · LATEST {max_rows} OF {} ACTIVE HOURS)",
+                            rows.len()
+                        )
+                    }
+                }
+            };
+
+            let row_pad = scale_px(12, dpi);
+            let _ = SelectObject(hdc_mem, hfont_label.into());
+            let mut section_rect = RECT {
+                left: list_rect.left + row_pad,
+                top: list_rect.top + scale_px(8, dpi),
+                right: list_rect.right - row_pad,
+                bottom: list_rect.top + scale_px(24, dpi),
+            };
+            draw_text(
+                hdc_mem,
+                &section_title,
+                &mut section_rect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                TEXT_MUTED,
+            );
 
             let display_rows: Vec<&(String, u64, u64)> = rows.iter().rev().take(max_rows).collect();
 
             if display_rows.is_empty() {
                 let _ = SelectObject(hdc_mem, hfont_row.into());
-                let mut empty_rect = list_rect;
+                let mut empty_rect = RECT {
+                    left: list_rect.left,
+                    top: list_rect.top + scale_px(24, dpi),
+                    right: list_rect.right,
+                    bottom: list_rect.bottom,
+                };
                 draw_text(
                     hdc_mem,
-                    "No recorded WSL traffic yet. Usage flushes every 60s.",
+                    "No recorded WSL traffic in this window yet.",
                     &mut empty_rect,
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER,
                     TEXT_MUTED,
@@ -692,14 +727,13 @@ fn paint_history(hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
                     .unwrap_or(1)
                     .max(1);
 
-                let inner_top = list_rect.top + scale_px(10, dpi);
+                let inner_top = list_rect.top + scale_px(28, dpi);
                 let inner_bottom = list_rect.bottom - scale_px(10, dpi);
                 let avail_h = (inner_bottom - inner_top).max(1);
                 let row_slot = (avail_h / (display_rows.len() as i32)).clamp(18, scale_px(28, dpi));
 
                 let label_w = scale_px(86, dpi);
                 let totals_w = scale_px(166, dpi);
-                let row_pad = scale_px(12, dpi);
                 let bar_left = list_rect.left + row_pad + label_w + scale_px(8, dpi);
                 let bar_right = list_rect.right - row_pad - totals_w - scale_px(10, dpi);
                 let bar_h = scale_px(8, dpi).max(4);

@@ -325,29 +325,35 @@ fn open_or_recover_db(path: &PathBuf) -> Result<Database, StorageError> {
     }
 }
 
+fn format_hourly_key(dt: time::OffsetDateTime) -> String {
+    format!(
+        "hourly:{:04}{:02}{:02}{:02}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour()
+    )
+}
+
+fn format_daily_key(dt: time::OffsetDateTime) -> String {
+    format!(
+        "daily:{:04}{:02}{:02}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day()
+    )
+}
+
 /// Return the current UTC key used in the hourly history table (`hourly:YYYYMMDDHH`).
 #[must_use]
 pub fn current_hourly_key() -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "hourly:{:04}{:02}{:02}{:02}",
-        now.year(),
-        now.month() as u8,
-        now.day(),
-        now.hour()
-    )
+    format_hourly_key(time::OffsetDateTime::now_utc())
 }
 
 /// Return the current UTC key used in the daily history table (`daily:YYYYMMDD`).
 #[must_use]
 pub fn current_daily_key() -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "daily:{:04}{:02}{:02}",
-        now.year(),
-        now.month() as u8,
-        now.day()
-    )
+    format_daily_key(time::OffsetDateTime::now_utc())
 }
 
 fn flush_to_db(up: u64, down: u64) -> Result<(), StorageError> {
@@ -414,6 +420,44 @@ pub fn get_hourly_history(limit: usize) -> Result<Vec<(String, u64, u64)>, Stora
 /// Returns an error string if database query fails.
 pub fn get_daily_history(limit: usize) -> Result<Vec<(String, u64, u64)>, StorageError> {
     get_history_from_table(&DAILY_TABLE, limit)
+}
+
+/// Retrieve daily history records falling within the last `days` calendar days (inclusive of today UTC).
+///
+/// # Errors
+/// Returns an error if database query fails.
+pub fn get_recent_daily_history(days: u32) -> Result<Vec<(String, u64, u64)>, StorageError> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let today_key = format_daily_key(now);
+    let cutoff_key = format_daily_key(now - time::Duration::days(i64::from(days - 1)));
+    get_history_range_from_table(&DAILY_TABLE, &cutoff_key, &today_key)
+}
+
+/// Retrieve hourly history records falling within the last `hours` clock hours (inclusive of the current UTC hour).
+///
+/// # Errors
+/// Returns an error if database query fails.
+pub fn get_recent_hourly_history(hours: u32) -> Result<Vec<(String, u64, u64)>, StorageError> {
+    if hours == 0 {
+        return Ok(Vec::new());
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let current_key = format_hourly_key(now);
+    let cutoff_key = format_hourly_key(now - time::Duration::hours(i64::from(hours - 1)));
+    get_history_range_from_table(&HOURLY_TABLE, &cutoff_key, &current_key)
+}
+
+fn get_history_range_from_table(
+    table_def: &TableDefinition<&str, [u8; 16]>,
+    min_key: &str,
+    max_key: &str,
+) -> Result<Vec<(String, u64, u64)>, StorageError> {
+    let mut rows = get_history_from_table(table_def, usize::MAX)?;
+    rows.retain(|(key, _, _)| key.as_str() >= min_key && key.as_str() <= max_key);
+    Ok(rows)
 }
 
 fn get_history_from_table(
@@ -647,6 +691,65 @@ mod tests {
         assert_eq!(daily.len(), 1);
         assert_eq!(daily[0].1, 1234);
         assert_eq!(daily[0].2, 5678);
+
+        unsafe {
+            std::env::remove_var("WSL_TRAFFIC_HISTORY_DB");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_recent_calendar_window_filters_stale_entries() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wsl_traffic_window_test_{}_{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("history.redb");
+
+        let now = time::OffsetDateTime::now_utc();
+        let stale_day = format_daily_key(now - time::Duration::days(30));
+        let today_day = format_daily_key(now);
+        let stale_hour = format_hourly_key(now - time::Duration::hours(48));
+        let current_hour = format_hourly_key(now);
+
+        {
+            let db = Database::create(&db_path).unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut daily = write_txn.open_table(DAILY_TABLE).unwrap();
+                daily
+                    .insert(stale_day.as_str(), &pack_totals(999, 999))
+                    .unwrap();
+                daily
+                    .insert(today_day.as_str(), &pack_totals(100, 200))
+                    .unwrap();
+
+                let mut hourly = write_txn.open_table(HOURLY_TABLE).unwrap();
+                hourly
+                    .insert(stale_hour.as_str(), &pack_totals(888, 888))
+                    .unwrap();
+                hourly
+                    .insert(current_hour.as_str(), &pack_totals(10, 20))
+                    .unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        unsafe {
+            std::env::set_var("WSL_TRAFFIC_HISTORY_DB", &db_path);
+        }
+
+        let recent_daily = get_recent_daily_history(7).unwrap();
+        assert_eq!(recent_daily, vec![(today_day, 100, 200)]);
+
+        let recent_hourly = get_recent_hourly_history(24).unwrap();
+        assert_eq!(recent_hourly, vec![(current_hour, 10, 20)]);
 
         unsafe {
             std::env::remove_var("WSL_TRAFFIC_HISTORY_DB");
