@@ -63,6 +63,8 @@ wsl-traffic-monitor.exe --diagnostics
 wsl-traffic-monitor.exe --json
 ```
 
+> **PowerShell note**: Because `wsl-traffic-monitor.exe` uses the Windows GUI subsystem (so normal launches don't flash a console window), interactive PowerShell does not wait for stdout unless piped — e.g. `.\wsl-traffic-monitor.exe --diagnostics | Out-String`.
+
 ## Workspace Layout
 
 - `apps/wsl-traffic-monitor`: Application entry point, version resources, CLI diagnostics, and Phase 0 experiment harness.
