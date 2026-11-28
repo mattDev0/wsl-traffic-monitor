@@ -92,14 +92,20 @@ fn main() {
         handle
     };
 
-    let settings = if let Some(loaded) = wsl_traffic_storage::load_settings_if_exists() {
-        let _ = wsl_traffic_windows::set_autostart(loaded.run_at_startup);
-        loaded
-    } else {
-        wsl_traffic_storage::UserSettings {
-            run_at_startup: wsl_traffic_windows::is_autostart_enabled(),
-            ..Default::default()
+    let settings = {
+        #[allow(unused_mut)]
+        let mut loaded = wsl_traffic_storage::load_settings();
+        #[cfg(windows)]
+        {
+            let registry_autostart = wsl_traffic_windows::is_autostart_enabled();
+            if loaded.run_at_startup != registry_autostart {
+                loaded.run_at_startup = registry_autostart;
+                if wsl_traffic_storage::load_settings_if_exists().is_some() {
+                    let _ = wsl_traffic_storage::save_settings(&loaded);
+                }
+            }
         }
+        loaded
     };
     let mut service = wsl_traffic_monitor::WslTrafficMonitorService::new();
 
