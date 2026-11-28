@@ -7,26 +7,37 @@ on:
 
 permissions:
   contents: write
-  id-token: write # required for Azure OIDC federation
+  id-token: write # required for GitHub build provenance attestations
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
-  SIGNING_ACCOUNT: wsl-traffic-signing
-  SIGNING_PROFILE: release
 
 jobs:
   publish-release:
     name: Build & Publish Release
     runs-on: windows-latest
-    # Matches the subject of the Azure federated credential:
-    # repo:mattDev0/wsl-traffic-monitor:environment:release
-    environment: release
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Verify Tag Matches Workspace Version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $tagNumeric = ($tag -split '-')[0]
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $wsVersion = $Matches[1]
+          } else {
+            throw "Could not find [workspace.package].version in Cargo.toml"
+          }
+          if ($tagNumeric -ne $wsVersion) {
+            throw "Git tag version '$tagNumeric' (from ${{ github.ref_name }}) does not match Cargo.toml workspace version '$wsVersion'"
+          }
+          Write-Host "Verified tag '${{ github.ref_name }}' matches workspace version '$wsVersion'."
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -46,43 +57,6 @@ jobs:
       - name: Build Windows Release Binary
         run: cargo build --release --package wsl-traffic-monitor-app
 
-      # Signing is optional so a tagged release still publishes before Trusted
-      # Signing identity validation completes. Every downstream step reports which
-      # mode it ran in, so an unsigned release is never mistaken for a signed one.
-      - name: Determine Signing Availability
-        id: signing
-        shell: pwsh
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-        run: |
-          if ([string]::IsNullOrEmpty($env:AZURE_CLIENT_ID)) {
-            Write-Host "::warning::Azure signing credentials absent - publishing UNSIGNED artifacts."
-            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
-
-      - name: Azure Login (OIDC)
-        if: steps.signing.outputs.enabled == 'true'
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Sign Executable
-        if: steps.signing.outputs.enabled == 'true'
-        uses: azure/trusted-signing-action@v0.5.1
-        with:
-          endpoint: ${{ env.SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ env.SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ env.SIGNING_PROFILE }}
-          files-folder: target/release
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -91,7 +65,7 @@ jobs:
         run: |
           $version = "${{ github.ref_name }}" -replace '^v', ''
           # VERSIONINFO accepts dotted numbers only, so strip any prerelease suffix
-          # (0.6.1-rc1 -> 0.6.1). The full string is still used for display and the
+          # (0.7.0-rc1 -> 0.7.0). The full string is still used for display and the
           # output filename.
           $numeric = ($version -split '-')[0]
           Write-Host "Building installer: display=$version versioninfo=$numeric"
@@ -101,39 +75,6 @@ jobs:
             "/DSourceExe=..\target\release\wsl-traffic-monitor.exe" `
             "installer\wsl-traffic-monitor.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
-
-      # The installer embeds the already-signed executable, but the installer itself
-      # is a separate binary and needs its own signature - it is the file users
-      # actually download and double-click, so it is the one SmartScreen judges.
-      - name: Sign Installer
-        if: steps.signing.outputs.enabled == 'true'
-        uses: azure/trusted-signing-action@v0.5.1
-        with:
-          endpoint: ${{ env.SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ env.SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ env.SIGNING_PROFILE }}
-          files-folder: installer/dist
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: Verify Signatures
-        if: steps.signing.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $targets = @(
-            "target\release\wsl-traffic-monitor.exe",
-            (Get-ChildItem "installer\dist\*.exe" | Select-Object -First 1).FullName
-          )
-          foreach ($t in $targets) {
-            $sig = Get-AuthenticodeSignature $t
-            Write-Host "$t -> $($sig.Status)"
-            if ($sig.Status -ne 'Valid') {
-              throw "Signature verification failed for ${t}: $($sig.Status)"
-            }
-            Write-Host "  signer: $($sig.SignerCertificate.Subject)"
-          }
 
       - name: Prepare Artifact Package
         shell: pwsh
@@ -180,35 +121,49 @@ jobs:
           "ZIP_NAME=$ZIP_NAME" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
           "SETUP_NAME=$SETUP_NAME" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
 
+      - name: Generate Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.SETUP_NAME }}
+
       - name: Compose Release Notes
         shell: pwsh
         run: |
-          $signed = "${{ steps.signing.outputs.enabled }}" -eq "true"
-          $signingLine = if ($signed) {
-            "- **Signing**: Signed via Azure Trusted Signing. Verify with ``Get-AuthenticodeSignature``."
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          $numeric = ($version -split '-')[0]
+          $changelog = Get-Content "CHANGELOG.md" -Raw
+          $escaped = [regex]::Escape($numeric)
+          $sectionPattern = "(?ms)^## \[$escaped\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $changesBody = if ($changelog -match $sectionPattern) {
+            $Matches[1].Trim()
           } else {
-            "- **Signing**: **UNSIGNED**. Windows SmartScreen will warn on first run (More info -> Run anyway). Verify the SHA-256 checksum below before running."
+            "See [CHANGELOG.md](https://github.com/mattDev0/wsl-traffic-monitor/blob/main/CHANGELOG.md) for details."
           }
 
           @"
           ## WSL Traffic Monitor ``${{ github.ref_name }}``
 
+          $changesBody
+
           ### Install
 
-          - ``${{ env.SETUP_NAME }}`` - installer. Per-user, no administrator rights needed.
-          - ``${{ env.ZIP_NAME }}`` - portable build. Note that autostart records the executable's
+          - ``${{ env.SETUP_NAME }}`` — per-user installer (no administrator rights needed).
+          - ``${{ env.ZIP_NAME }}`` — portable build. Note that autostart records the executable's
             current path, so moving the folder breaks startup; prefer the installer if you want
             it to run at sign-in.
 
           ### Verification & Integrity
 
           - **Platform**: Windows x64 (``x86_64-pc-windows-msvc``), Windows 10 1903 or later
-          $signingLine
-          - **Checksums**: see ``SHA256SUMS.txt``
+          - **Signing**: **UNSIGNED** (no paid Authenticode certificate). Windows SmartScreen will warn on first run (*More info -> Run anyway*). Verify the build provenance attestation and SHA-256 checksum before running:
+            - Provenance: ``gh attestation verify ${{ env.SETUP_NAME }} --owner mattDev0``
+            - Checksums: see ``SHA256SUMS.txt``
 
-          ### Measurement scope
+          ### Measurement Scope
 
-          NAT networking mode only. Mirrored, VirtioProxy and disabled networking are detected
+          NAT networking mode only. Mirrored, VirtioProxy, and disabled networking are detected
           and reported as unsupported; ``.wslconfig`` is never modified. Docker Desktop traffic
           shares the WSL NAT adapter and is not separated out.
           "@ | Out-File -Encoding utf8 release_notes.md

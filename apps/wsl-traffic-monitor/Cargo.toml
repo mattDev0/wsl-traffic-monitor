@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Placeholder application entry point for WSL Traffic Monitor."
+description = "Native Windows tray application and CLI diagnostics for WSL Traffic Monitor."
 
 [[bin]]
 name = "wsl-traffic-monitor"
