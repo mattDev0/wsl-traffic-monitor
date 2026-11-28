@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 pub mod error;
+mod icon_math;
 
 pub use error::UiError;
 use wsl_traffic_monitor::NetworkProvider;
@@ -54,7 +55,9 @@ mod tests {
         let settings = wsl_traffic_storage::UserSettings::default();
         let handler = win_tray::TrayStateImpl {
             service,
-            settings: std::sync::Arc::new(std::sync::Mutex::new(settings)),
+            settings: std::sync::Arc::new(std::sync::Mutex::new(win_tray::TrackedSettings::new(
+                settings,
+            ))),
             current_icon: None,
             hwnd_overlay: None,
         };

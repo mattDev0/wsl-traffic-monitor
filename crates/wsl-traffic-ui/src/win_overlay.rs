@@ -22,17 +22,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, DefWindowProcW, GetSystemMetrics, GetWindowRect, HTCAPTION,
     HWND_TOPMOST, LWA_ALPHA, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SendMessageW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
-use wsl_traffic_core::MeasurementConfidence;
-use wsl_traffic_core::format_speed_compact;
+use wsl_traffic_core::{MeasurementConfidence, SpeedUnit, format_speed};
 use wsl_traffic_monitor::{MonitorState, MonitorStateSnapshot};
 
-const BASE_OVERLAY_WIDTH: i32 = 160;
+use crate::win_tray::TrackedSettings;
+
+const BASE_OVERLAY_WIDTH: i32 = 184;
 const BASE_OVERLAY_HEIGHT: i32 = 58;
 const WM_OVERLAY_RBUTTONUP: u32 = WM_USER + 2;
 
@@ -45,7 +46,7 @@ use std::sync::{Arc, Mutex};
 pub struct OverlayData {
     pub hwnd_tray: HWND,
     pub snapshot: MonitorStateSnapshot,
-    pub settings: Arc<Mutex<wsl_traffic_storage::UserSettings>>,
+    pub settings: Arc<Mutex<TrackedSettings>>,
 }
 
 use crate::UiError;
@@ -62,13 +63,14 @@ fn get_dpi_for_window(hwnd: HWND) -> u32 {
 #[allow(unsafe_code)]
 pub fn create_overlay_window(
     hwnd_tray: HWND,
-    shared_settings: &Arc<Mutex<wsl_traffic_storage::UserSettings>>,
+    shared_settings: &Arc<Mutex<TrackedSettings>>,
 ) -> Result<HWND, UiError> {
     let settings = shared_settings
         .lock()
         .map_err(|_| UiError::WindowCreationFailed {
             details: "Failed to lock settings".to_string(),
         })?
+        .settings
         .clone();
     let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
         .map_err(|e| UiError::WindowCreationFailed {
@@ -122,18 +124,18 @@ pub fn create_overlay_window(
     let default_x = work_area.right - overlay_w - 20;
     let default_y = work_area.bottom - overlay_h - 20;
 
-    let (x, y) = if settings.overlay_x >= 0 && settings.overlay_y >= 0 {
+    let (x, y) = if let (Some(ox), Some(oy)) = (settings.overlay_x, settings.overlay_y) {
         let check_rect = RECT {
-            left: settings.overlay_x,
-            top: settings.overlay_y,
-            right: settings.overlay_x + overlay_w,
-            bottom: settings.overlay_y + overlay_h,
+            left: ox,
+            top: oy,
+            right: ox + overlay_w,
+            bottom: oy + overlay_h,
         };
         let hmon = unsafe { MonitorFromRect(&check_rect, MONITOR_DEFAULTTONULL) };
         if hmon.0.is_null() {
             (default_x, default_y)
         } else {
-            (settings.overlay_x, settings.overlay_y)
+            (ox, oy)
         }
     } else {
         (default_x, default_y)
@@ -158,6 +160,24 @@ pub fn create_overlay_window(
     .map_err(|e| UiError::WindowCreationFailed {
         details: format!("Failed to create overlay window: {e}"),
     })?;
+
+    // If the target monitor has a different DPI from the primary/system DPI, resize to match.
+    let actual_dpi = get_dpi_for_window(hwnd);
+    if actual_dpi != dpi {
+        let scaled_w = ((BASE_OVERLAY_WIDTH * actual_dpi as i32) + 48) / 96;
+        let scaled_h = ((BASE_OVERLAY_HEIGHT * actual_dpi as i32) + 48) / 96;
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                scaled_w,
+                scaled_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 
     // Store state
     OVERLAY_DATA.with(|data| {
@@ -212,9 +232,13 @@ pub fn set_overlay_visible(hwnd: HWND, visible: bool) {
 }
 
 /// Set overlay opacity (50-100%).
-#[allow(dead_code, unsafe_code)]
+#[allow(unsafe_code)]
 pub fn set_overlay_opacity(hwnd: HWND, opacity: u8) {
-    let alpha = ((u32::from(opacity) * 255) / 100) as u8;
+    let clamped = opacity.clamp(
+        wsl_traffic_storage::MIN_OVERLAY_OPACITY,
+        wsl_traffic_storage::MAX_OVERLAY_OPACITY,
+    );
+    let alpha = ((u32::from(clamped) * 255) / 100) as u8;
     unsafe {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
     }
@@ -232,7 +256,7 @@ unsafe extern "system" fn WndProcOverlay(
             let locked = OVERLAY_DATA.with(|data| {
                 data.borrow()
                     .as_ref()
-                    .and_then(|d| d.settings.lock().ok().map(|s| s.overlay_locked))
+                    .and_then(|d| d.settings.lock().ok().map(|s| s.settings.overlay_locked))
                     .unwrap_or(false)
             });
 
@@ -257,10 +281,10 @@ unsafe extern "system" fn WndProcOverlay(
             if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
                 OVERLAY_DATA.with(|data| {
                     if let Some(d) = data.borrow_mut().as_mut() {
-                        if let Ok(mut s) = d.settings.lock() {
-                            s.overlay_x = rect.left;
-                            s.overlay_y = rect.top;
-                            let _ = wsl_traffic_storage::save_settings(&s);
+                        if let Ok(mut ts) = d.settings.lock() {
+                            ts.settings.overlay_x = Some(rect.left);
+                            ts.settings.overlay_y = Some(rect.top);
+                            ts.save();
                         }
                     }
                 });
@@ -392,14 +416,16 @@ fn paint_overlay(hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
             let old_font = SelectObject(hdc_mem, hfont_header.into());
 
             let pad_x = ((8 * dpi as i32) + 48) / 96;
+            let pad_y = ((4 * dpi as i32) + 48) / 96;
+            let gap_y = ((2 * dpi as i32) + 48) / 96;
             let header_h = ((16 * dpi as i32) + 48) / 96;
             let row_h = ((18 * dpi as i32) + 48) / 96;
 
             let mut header_rect = RECT {
                 left: pad_x,
-                top: 4,
+                top: pad_y,
                 right: width - pad_x,
-                bottom: 4 + header_h,
+                bottom: pad_y + header_h,
             };
             let _ = SetTextColor(hdc_mem, badge_color);
             let mut header_wide: Vec<u16> = badge_text.encode_utf16().chain(Some(0)).collect();
@@ -432,20 +458,24 @@ fn paint_overlay(hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
             let _ = SelectObject(hdc_mem, hfont_speed.into());
             let _ = DeleteObject(hfont_header.into());
 
-            let down_str = format!("D  {}", format_speed_compact(d.snapshot.download_speed));
-            let up_str = format!("U  {}", format_speed_compact(d.snapshot.upload_speed));
+            let speed_unit = d
+                .settings
+                .lock()
+                .map_or(SpeedUnit::Bytes, |ts| ts.settings.speed_unit);
+            let down_str = format!("D  {}", format_speed(d.snapshot.download_speed, speed_unit));
+            let up_str = format!("U  {}", format_speed(d.snapshot.upload_speed, speed_unit));
 
             let mut down_rect = RECT {
                 left: pad_x,
-                top: 4 + header_h + 2,
+                top: pad_y + header_h + gap_y,
                 right: width - pad_x,
-                bottom: 4 + header_h + 2 + row_h,
+                bottom: pad_y + header_h + gap_y + row_h,
             };
             let mut up_rect = RECT {
                 left: pad_x,
-                top: 4 + header_h + 2 + row_h,
+                top: pad_y + header_h + gap_y + row_h,
                 right: width - pad_x,
-                bottom: 4 + header_h + 2 + (row_h * 2),
+                bottom: pad_y + header_h + gap_y + (row_h * 2),
             };
 
             // Cyan for download (0x00FFDC00)

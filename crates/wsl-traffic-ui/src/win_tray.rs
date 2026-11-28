@@ -13,6 +13,7 @@
 )]
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -21,15 +22,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetMessageW, HICON, IDI_APPLICATION, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY,
-    WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SM_CYSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
-use wsl_traffic_core::{format_speed, format_speed_compact};
-use wsl_traffic_monitor::{NetworkProvider, WslTrafficMonitorService};
+use wsl_traffic_core::{format_speed, format_speed_compact_with_unit};
+use wsl_traffic_monitor::{MonitorState, NetworkProvider, WslTrafficMonitorService};
 
-use crate::win_overlay;
+use crate::{icon_math, win_overlay};
 use std::fmt::Write as _;
 
 const WM_TRAY_ICON: u32 = WM_USER + 1;
@@ -47,12 +49,29 @@ const ID_TRAY_TOGGLE_OVERLAY: usize = 1009;
 const ID_TRAY_LOCK_OVERLAY: usize = 1010;
 const TRAY_TIMER_ID: usize = 1;
 
-use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
-
 static WM_TASKBARCREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static TRAY_STATE: std::cell::RefCell<Option<Box<dyn TrayHandler>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub struct TrackedSettings {
+    pub settings: wsl_traffic_storage::UserSettings,
+    pub last_mtime: Option<std::time::SystemTime>,
+}
+
+impl TrackedSettings {
+    pub fn new(settings: wsl_traffic_storage::UserSettings) -> Self {
+        Self {
+            settings,
+            last_mtime: wsl_traffic_storage::get_settings_modified_time(),
+        }
+    }
+
+    pub fn save(&mut self) {
+        let _ = wsl_traffic_storage::save_settings(&self.settings);
+        self.last_mtime = wsl_traffic_storage::get_settings_modified_time();
+    }
 }
 
 trait TrayHandler {
@@ -60,33 +79,93 @@ trait TrayHandler {
     fn on_tray_icon(&mut self, hwnd: HWND, lparam: LPARAM);
     fn on_command(&mut self, hwnd: HWND, wparam: WPARAM);
     fn on_destroy(&mut self, hwnd: HWND);
+    fn on_end_session(&mut self, hwnd: HWND);
     fn set_overlay_hwnd(&mut self, overlay_hwnd: HWND);
 }
 
 pub struct TrayStateImpl<P: NetworkProvider> {
     pub(crate) service: WslTrafficMonitorService<P>,
-    pub(crate) settings: std::sync::Arc<std::sync::Mutex<wsl_traffic_storage::UserSettings>>,
+    pub(crate) settings: std::sync::Arc<std::sync::Mutex<TrackedSettings>>,
     pub(crate) current_icon: Option<HICON>,
     pub(crate) hwnd_overlay: Option<HWND>,
 }
 
 impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
+    #[allow(unsafe_code)]
     fn on_timer(&mut self, hwnd: HWND) {
-        let snapshot = self.service.get_snapshot();
-        let settings = self.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        // Hot-reload settings if edited externally (e.g. via Settings... -> settings.json)
+        if let Some(mtime) = wsl_traffic_storage::get_settings_modified_time() {
+            let needs_reload = self
+                .settings
+                .lock()
+                .is_ok_and(|ts| ts.last_mtime != Some(mtime));
+            if needs_reload {
+                if let Some(new_settings) = wsl_traffic_storage::load_settings_if_exists() {
+                    let old_settings = if let Ok(mut ts) = self.settings.lock() {
+                        let prev = ts.settings.clone();
+                        ts.settings = new_settings.clone();
+                        ts.last_mtime = Some(mtime);
+                        Some(prev)
+                    } else {
+                        None
+                    };
 
-        let tip_text =
-            if snapshot.status == wsl_traffic_monitor::MonitorState::UnsupportedNetworkingMode {
-                "WSL Network Traffic\nUnsupported Mode (Mirrored/VirtioProxy)".to_string()
-            } else {
-                format!(
-                    "WSL Network Traffic\nDown: {}\nUp: {}",
-                    format_speed(snapshot.download_speed, settings.speed_unit),
-                    format_speed(snapshot.upload_speed, settings.speed_unit)
-                )
-            };
-        let down_compact = format_speed_compact(snapshot.download_speed);
-        let up_compact = format_speed_compact(snapshot.upload_speed);
+                    if let Some(old) = old_settings {
+                        if new_settings.run_at_startup != old.run_at_startup {
+                            let _ = wsl_traffic_windows::set_autostart(new_settings.run_at_startup);
+                        }
+                        if new_settings.poll_interval_ms != old.poll_interval_ms {
+                            self.service
+                                .set_poll_interval(std::time::Duration::from_millis(
+                                    new_settings.poll_interval_ms,
+                                ));
+                            unsafe {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TRAY_TIMER_ID,
+                                    new_settings.poll_interval_ms as u32,
+                                    None,
+                                );
+                            }
+                        }
+                        if let Some(overlay_hwnd) = self.hwnd_overlay {
+                            if new_settings.show_overlay != old.show_overlay {
+                                win_overlay::set_overlay_visible(
+                                    overlay_hwnd,
+                                    new_settings.show_overlay,
+                                );
+                            }
+                            if new_settings.overlay_opacity != old.overlay_opacity {
+                                win_overlay::set_overlay_opacity(
+                                    overlay_hwnd,
+                                    new_settings.overlay_opacity,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let snapshot = self.service.get_snapshot();
+        let settings = self
+            .settings
+            .lock()
+            .map(|ts| ts.settings.clone())
+            .unwrap_or_default();
+
+        let tip_text = if snapshot.status == MonitorState::UnsupportedNetworkingMode {
+            "WSL Network Traffic\nUnsupported Mode (Mirrored/VirtioProxy)".to_string()
+        } else {
+            format!(
+                "WSL Network Traffic\nDown: {}\nUp: {}",
+                format_speed(snapshot.download_speed, settings.speed_unit),
+                format_speed(snapshot.upload_speed, settings.speed_unit)
+            )
+        };
+        let down_compact =
+            format_speed_compact_with_unit(snapshot.download_speed, settings.speed_unit);
+        let up_compact = format_speed_compact_with_unit(snapshot.upload_speed, settings.speed_unit);
 
         self.update_tray_icon(hwnd, &tip_text, &down_compact, &up_compact);
 
@@ -97,9 +176,15 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
 
     fn on_tray_icon(&mut self, hwnd: HWND, lparam: LPARAM) {
         let event = lparam.0 as u32;
-        if event == windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP {
-            let settings = self.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        if event == WM_RBUTTONUP {
+            let settings = self
+                .settings
+                .lock()
+                .map(|ts| ts.settings.clone())
+                .unwrap_or_default();
             show_context_menu(hwnd, &self.service, &settings);
+        } else if event == WM_LBUTTONUP {
+            self.toggle_overlay();
         }
     }
 
@@ -114,32 +199,22 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
         } else if control_id == ID_TRAY_HISTORY {
             show_history(hwnd);
         } else if control_id == ID_TRAY_SETTINGS {
-            let settings = self.settings.lock().map(|s| s.clone()).unwrap_or_default();
-            open_settings(hwnd, &settings);
+            open_settings(hwnd, &self.settings);
         } else if control_id == ID_TRAY_DIAGNOSTICS {
             export_diagnostics(hwnd);
         } else if control_id == ID_TRAY_AUTOSTART {
-            if let Ok(mut s) = self.settings.lock() {
-                s.run_at_startup = !s.run_at_startup;
-                let _ = wsl_traffic_storage::save_settings(&s);
-                let _ = wsl_traffic_windows::set_autostart(s.run_at_startup);
+            if let Ok(mut ts) = self.settings.lock() {
+                ts.settings.run_at_startup = !ts.settings.run_at_startup;
+                let enabled = ts.settings.run_at_startup;
+                ts.save();
+                let _ = wsl_traffic_windows::set_autostart(enabled);
             }
         } else if control_id == ID_TRAY_TOGGLE_OVERLAY {
-            let show_overlay = if let Ok(mut s) = self.settings.lock() {
-                s.show_overlay = !s.show_overlay;
-                let _ = wsl_traffic_storage::save_settings(&s);
-                s.show_overlay
-            } else {
-                false
-            };
-            if let Some(overlay_hwnd) = self.hwnd_overlay {
-                win_overlay::set_overlay_visible(overlay_hwnd, show_overlay);
-                win_overlay::update_overlay_snapshot(overlay_hwnd, self.service.get_snapshot());
-            }
+            self.toggle_overlay();
         } else if control_id == ID_TRAY_LOCK_OVERLAY {
-            if let Ok(mut s) = self.settings.lock() {
-                s.overlay_locked = !s.overlay_locked;
-                let _ = wsl_traffic_storage::save_settings(&s);
+            if let Ok(mut ts) = self.settings.lock() {
+                ts.settings.overlay_locked = !ts.settings.overlay_locked;
+                ts.save();
             }
             if let Some(overlay_hwnd) = self.hwnd_overlay {
                 win_overlay::update_overlay_snapshot(overlay_hwnd, self.service.get_snapshot());
@@ -149,6 +224,7 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
 
     #[allow(unsafe_code)]
     fn on_destroy(&mut self, _hwnd: HWND) {
+        let _ = wsl_traffic_storage::flush_history();
         if let Some(overlay_hwnd) = self.hwnd_overlay.take() {
             unsafe {
                 let _ = DestroyWindow(overlay_hwnd);
@@ -165,18 +241,51 @@ impl<P: NetworkProvider> TrayHandler for TrayStateImpl<P> {
         }
     }
 
+    #[allow(unsafe_code)]
+    fn on_end_session(&mut self, hwnd: HWND) {
+        let _ = wsl_traffic_storage::flush_history();
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        if let Some(old_icon) = self.current_icon.take() {
+            unsafe {
+                let _ = DestroyIcon(old_icon);
+            }
+        }
+    }
+
     fn set_overlay_hwnd(&mut self, overlay_hwnd: HWND) {
         self.hwnd_overlay = Some(overlay_hwnd);
     }
 }
 
 impl<P: NetworkProvider> TrayStateImpl<P> {
+    fn toggle_overlay(&mut self) {
+        let show_overlay = if let Ok(mut ts) = self.settings.lock() {
+            ts.settings.show_overlay = !ts.settings.show_overlay;
+            ts.save();
+            ts.settings.show_overlay
+        } else {
+            return;
+        };
+        if let Some(overlay_hwnd) = self.hwnd_overlay {
+            win_overlay::set_overlay_visible(overlay_hwnd, show_overlay);
+            win_overlay::update_overlay_snapshot(overlay_hwnd, self.service.get_snapshot());
+        }
+    }
+
     #[allow(unsafe_code)]
     fn update_tray_icon(&mut self, hwnd: HWND, tip: &str, down_compact: &str, up_compact: &str) {
         let down_text = format!("D {down_compact}");
         let up_text = format!("U {up_compact}");
 
-        let new_icon = create_speed_icon(&down_text, &up_text);
+        let new_icon = create_speed_icon(hwnd, &down_text, &up_text);
 
         let mut flags = NIF_TIP | NIF_MESSAGE;
         let icon_to_set = if let Some(icon) = new_icon {
@@ -271,8 +380,17 @@ unsafe extern "system" fn WndProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             });
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                TRAY_STATE.with(|state| {
+                    if let Ok(mut guard) = state.try_borrow_mut() {
+                        if let Some(handler) = guard.as_mut() {
+                            handler.on_end_session(hwnd);
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -351,11 +469,6 @@ fn load_app_icon(instance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     }
 }
 
-/// Download glyph colour as (R, G, B).
-const ICON_DOWN_RGB: (u32, u32, u32) = (0x00, 0xDC, 0xFF);
-/// Upload glyph colour as (R, G, B).
-const ICON_UP_RGB: (u32, u32, u32) = (0xFF, 0xD0, 0x00);
-
 /// Render the speed readout into a 32bpp icon with a real per-pixel alpha channel.
 ///
 /// A colour bitmap plus a 1bpp mask cannot express partial coverage, so the icon was
@@ -364,7 +477,7 @@ const ICON_UP_RGB: (u32, u32, u32) = (0xFF, 0xD0, 0x00);
 /// white onto a zeroed buffer and the coverage of each pixel is recovered from its
 /// brightness, then recoloured and premultiplied.
 #[allow(unsafe_code)]
-fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
+fn create_speed_icon(hwnd: HWND, down_text: &str, up_text: &str) -> Option<HICON> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap,
@@ -375,10 +488,20 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
 
-    const WIDTH: i32 = 32;
-    const HEIGHT: i32 = 32;
-
     unsafe {
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let width = {
+            let w = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+            if w <= 0 { 32 } else { w.clamp(16, 64) }
+        };
+        let height = {
+            let h = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+            if h <= 0 { 32 } else { h.clamp(16, 64) }
+        };
+
         let hdc_mem = CreateCompatibleDC(None);
         if hdc_mem.is_invalid() {
             return None;
@@ -388,8 +511,8 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
-                biWidth: WIDTH,
-                biHeight: -HEIGHT,
+                biWidth: width,
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -399,19 +522,23 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
         };
 
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbm_color = CreateDIBSection(
+        let Ok(hbm_color) = CreateDIBSection(
             Some(hdc_mem),
             &raw const bmi,
             DIB_RGB_COLORS,
             &raw mut bits,
             None,
             0,
-        )
-        .ok()?;
+        ) else {
+            let _ = DeleteDC(hdc_mem);
+            return None;
+        };
 
         // The mask is ignored for 32bpp alpha icons but ICONINFO still requires one.
-        let mask_bytes = vec![0u8; ((WIDTH * HEIGHT) / 8) as usize];
-        let hbm_mask = CreateBitmap(WIDTH, HEIGHT, 1, 1, Some(mask_bytes.as_ptr().cast()));
+        // Win32 1bpp bitmaps align each scanline to 16-bit (2-byte) boundaries.
+        let mask_stride = (((width + 15) / 16) * 2) as usize;
+        let mask_bytes = vec![0u8; mask_stride * height as usize];
+        let hbm_mask = CreateBitmap(width, height, 1, 1, Some(mask_bytes.as_ptr().cast()));
 
         if hbm_color.is_invalid() || hbm_mask.is_invalid() || bits.is_null() {
             if !hbm_color.is_invalid() {
@@ -424,7 +551,7 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
             return None;
         }
 
-        let pixel_count = (WIDTH * HEIGHT) as usize;
+        let pixel_count = (width * height) as usize;
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count);
         pixels.fill(0);
 
@@ -433,9 +560,10 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
 
         // ClearType writes subpixel colour fringes that cannot be reduced to a single
         // coverage value; greyscale antialiasing keeps brightness proportional to coverage.
+        let font_height = -((height * 13) / 32).max(8);
         let font_name: Vec<u16> = "Segoe UI".encode_utf16().chain(Some(0)).collect();
         let hfont = CreateFontW(
-            -13,
+            font_height,
             0,
             0,
             0,
@@ -458,8 +586,8 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
         let mut rect_down = RECT {
             left: 0,
             top: 0,
-            right: WIDTH,
-            bottom: HEIGHT / 2,
+            right: width,
+            bottom: height / 2,
         };
         let mut down_wide: Vec<u16> = down_text.encode_utf16().chain(Some(0)).collect();
         let down_len = down_wide.len() - 1;
@@ -472,9 +600,9 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
 
         let mut rect_up = RECT {
             left: 0,
-            top: HEIGHT / 2,
-            right: WIDTH,
-            bottom: HEIGHT,
+            top: height / 2,
+            right: width,
+            bottom: height,
         };
         let mut up_wide: Vec<u16> = up_text.encode_utf16().chain(Some(0)).collect();
         let up_len = up_wide.len() - 1;
@@ -491,7 +619,7 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
         let _ = SelectObject(hdc_mem, old_bm as HGDIOBJ);
         let _ = DeleteDC(hdc_mem);
 
-        colourise_coverage(pixels, WIDTH as usize, HEIGHT as usize);
+        icon_math::colourise_coverage(pixels, width as usize, height as usize);
 
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -506,35 +634,6 @@ fn create_speed_icon(down_text: &str, up_text: &str) -> Option<HICON> {
         let _ = DeleteObject(hbm_mask.into());
 
         hicon
-    }
-}
-
-/// Turn white-on-transparent glyph coverage into premultiplied coloured pixels.
-///
-/// Brightness of the rendered pixel is the antialiased coverage of the glyph, which
-/// becomes the alpha value. The shell composites tray icons with `AlphaBlend`, so the
-/// colour channels are premultiplied by that alpha.
-fn colourise_coverage(pixels: &mut [u32], width: usize, height: usize) {
-    for y in 0..height {
-        let (r, g, b) = if y < height / 2 {
-            ICON_DOWN_RGB
-        } else {
-            ICON_UP_RGB
-        };
-
-        for x in 0..width {
-            let idx = y * width + x;
-            let px = pixels[idx];
-            // Top-down BI_RGB pixels are 0x00RRGGBB until we write alpha.
-            let coverage = ((px >> 16) & 0xFF).max((px >> 8) & 0xFF).max(px & 0xFF);
-
-            pixels[idx] = if coverage == 0 {
-                0
-            } else {
-                let pm = |c: u32| (c * coverage) / 255;
-                (coverage << 24) | (pm(r) << 16) | (pm(g) << 8) | pm(b)
-            };
-        }
     }
 }
 
@@ -553,7 +652,12 @@ fn show_context_menu<P: NetworkProvider>(
         "Upload: {}",
         format_speed(snapshot.upload_speed, settings.speed_unit)
     );
-    let status_str = format!("Status: {:?}", snapshot.status);
+    let status_label = match snapshot.status {
+        MonitorState::Active => "Active",
+        MonitorState::Disconnected => "Offline (Waiting for WSL)",
+        MonitorState::UnsupportedNetworkingMode => "Unsupported Networking Mode",
+    };
+    let status_str = format!("Status: {status_label}");
 
     unsafe {
         // Safety: Creating context popup menu. Handle is verified and closed by standard TrackPopupMenu flow.
@@ -701,7 +805,10 @@ pub fn run_tray_ui<P: NetworkProvider>(
     service: WslTrafficMonitorService<P>,
     settings: wsl_traffic_storage::UserSettings,
 ) -> Result<(), UiError> {
-    let shared_settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    let initial_poll_interval_ms = settings.poll_interval_ms;
+    let should_show_welcome = !settings.has_shown_welcome;
+    let shared_settings =
+        std::sync::Arc::new(std::sync::Mutex::new(TrackedSettings::new(settings)));
 
     TRAY_STATE.with(|state| {
         *state.borrow_mut() = Some(Box::new(TrayStateImpl {
@@ -800,10 +907,21 @@ pub fn run_tray_ui<P: NetworkProvider>(
             return Err(UiError::TrayIconInitializationFailed);
         }
 
-        show_startup_balloon(hwnd);
+        if should_show_welcome {
+            show_startup_balloon(hwnd);
+            if let Ok(mut ts) = shared_settings.lock() {
+                ts.settings.has_shown_welcome = true;
+                ts.save();
+            }
+        }
 
-        // Safety: SetTimer schedules 1-second ticks in WndProc timer.
-        let timer = SetTimer(Some(hwnd), TRAY_TIMER_ID, 1000, None);
+        // Safety: SetTimer schedules polling-aligned ticks in WndProc timer.
+        let timer = SetTimer(
+            Some(hwnd),
+            TRAY_TIMER_ID,
+            initial_poll_interval_ms as u32,
+            None,
+        );
         if timer == 0 {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             return Err(UiError::WindowCreationFailed {
@@ -812,8 +930,8 @@ pub fn run_tray_ui<P: NetworkProvider>(
         }
 
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        // Safety: standard Win32 message pump processing.
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // Safety: standard Win32 message pump processing; exit on 0 (WM_QUIT) or -1 (error).
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -929,11 +1047,16 @@ fn show_history(hwnd: HWND) {
 }
 
 #[allow(unsafe_code)]
-fn open_settings(hwnd: HWND, settings: &wsl_traffic_storage::UserSettings) {
-    let _ = wsl_traffic_storage::save_settings(settings);
+fn open_settings(hwnd: HWND, tracked: &std::sync::Arc<std::sync::Mutex<TrackedSettings>>) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
     if let Some(path) = wsl_traffic_storage::get_settings_path() {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+        if !path.exists() {
+            if let Ok(mut ts) = tracked.lock() {
+                ts.save();
+            }
+        }
         let file_wide: Vec<u16> = path
             .to_string_lossy()
             .encode_utf16()
